@@ -942,6 +942,195 @@
   animation: fade-in 0.12s ease both;
 }
 
+/* 联机排行榜 */
+.lb-head,
+.lb-row {
+  grid-template-columns: 44px minmax(140px, 1.1fr) minmax(170px, 1.5fr) minmax(160px, 0.95fr) 104px;
+  align-items: center;
+  column-gap: 18px;
+  padding-inline: 18px;
+}
+/* 榜单卡片不裁剪溢出，结构 Tooltip 才能完整显示；圆角由首尾行自己承担 */
+.lb-board > :first-child {
+  border-top-left-radius: 13px;
+  border-top-right-radius: 13px;
+}
+.lb-board .lb-row:last-child {
+  border-bottom-left-radius: 13px;
+  border-bottom-right-radius: 13px;
+}
+.lb-board .lb-row:has(.lb-tip) {
+  z-index: 6;
+}
+.lb-row {
+  display: grid;
+}
+.lb-head {
+  display: none;
+  height: 38px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.lb-row {
+  position: relative;
+  min-height: 70px;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--line);
+  transition: background 0.15s;
+}
+.lb-row:last-child {
+  border-bottom: 0;
+}
+.lb-row:hover {
+  background: var(--hover-band);
+}
+.lb-self,
+.lb-self:hover {
+  background: color-mix(in oklab, var(--info) 7%, transparent);
+}
+.lb-self::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--info);
+}
+.lb-me {
+  color: var(--info);
+  background: color-mix(in oklab, var(--info) 12%, var(--surface));
+  border-color: color-mix(in oklab, var(--info) 30%, transparent);
+}
+.lb-rank {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+  background: var(--surface-3);
+}
+.lb-rank-none {
+  background: transparent;
+  color: var(--ink-4);
+}
+.lb-medal {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.55),
+    0 1px 2px rgb(15 23 42 / 0.14);
+}
+.lb-medal-1 {
+  color: #3b2a05;
+  background: linear-gradient(160deg, #fde68a, #f2b630 55%, #d4930f);
+}
+.lb-medal-2 {
+  color: #27303b;
+  background: linear-gradient(160deg, #f4f6f9, #c9d0da 55%, #a1abb9);
+}
+.lb-medal-3 {
+  color: #3d1f0b;
+  background: linear-gradient(160deg, #f8d3b3, #d9956a 55%, #b46c3c);
+}
+.lb-value {
+  font-size: 22px;
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.lb-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.lb-fill {
+  display: flex;
+  gap: 2px;
+  height: 100%;
+  transition: width 0.45s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.lb-seg {
+  min-width: 3px;
+  height: 100%;
+  flex-basis: 0;
+  transition: opacity 0.18s;
+}
+.lb-seg:first-child {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+}
+.lb-seg:last-child {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+}
+.lb-tip {
+  left: 0;
+  bottom: calc(100% + 10px);
+  min-width: 250px;
+}
+.lb-invite {
+  background: color-mix(in oklab, var(--surface-2) 70%, transparent);
+}
+.seg-item:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+@media (min-width: 768px) {
+  .lb-head {
+    display: grid;
+  }
+}
+@media (max-width: 767px) {
+  .lb-row {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "rank name roi"
+      "rank value value"
+      "rank bar bar";
+    align-items: start;
+    row-gap: 8px;
+    column-gap: 12px;
+    padding: 14px;
+  }
+  .lb-c-rank {
+    grid-area: rank;
+  }
+  .lb-c-name {
+    grid-area: name;
+  }
+  .lb-c-roi {
+    grid-area: roi;
+  }
+  .lb-c-value {
+    grid-area: value;
+  }
+  .lb-c-bar {
+    grid-area: bar;
+  }
+  .lb-value {
+    font-size: 20px;
+  }
+  /* 触屏：结构明细在结构条下方展开，不遮挡行内容 */
+  .lb-tip {
+    position: static;
+    margin-top: 10px;
+    min-width: 0;
+    max-width: none;
+    box-shadow: none;
+    background: var(--surface-2);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
 /* 额度分段表 */
 .meter {
   display: grid;

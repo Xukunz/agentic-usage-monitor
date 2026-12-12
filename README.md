@@ -14,6 +14,7 @@
 - **实时额度**：5 小时与每周窗口的剩余比例和逐秒倒计时，按已过时间与已用比例外推本窗口是否会提前用尽，并推算「满额价值」（窗口用满时的 API 等价美金）。
 - **订阅月与档位历史**：每个工具独立设置订阅刷新日；按生效日期记录升档 / 降档（如 Pro $20 → Max $100），历史月份始终按当时的档位计算，不被后来的换档污染。
 - **跨档位防削减对比**：5h 满额按天、周满额按周、等效消耗按订阅月画出走势，并按「每 $1 月费」与「折算 $20 基准档」归一化。低使用率窗口按近似推算保留，官方中途重置与离群窗口自动识别并默认剔除；最近窗口较历史基准下降超过 15% 即提示「疑似削减」。概览页的**订阅性价比横评**把三家包月工具放在同一把尺子上比较。
+- **联机排行榜**：与好友比较本月的总等效美金、各工具消耗结构与回本倍数。一台 Hub 做房主，其他人的 Hub 每 5 分钟推送一次脱敏后的月度汇总；房间密钥与 API_KEY 完全隔离，联机数据不含项目名、路径、会话 ID 或主机名。
 - **DeepSeek 峰谷计价**：工作日北京时间峰时按双倍计价（排除中国法定节假日），统计谷时节省与节省率，并画出当天的峰谷时段。
 - **定价管理**：每日同步 LiteLLM 基准价，可为任意模型设置本地单价或别名，保存后重算全部历史费用。
 - **会话明细**：按关键字、工具、节点、模型、时间筛选和排序，在侧边抽屉（移动端为底部弹层）查看逐轮 Token 与费用。
@@ -111,7 +112,7 @@ nginx 示例（白名单之外的路径一律拒绝）：
 ```nginx
 location = /llm-monitor { return 301 /llm-monitor/; }
 
-location ~ ^/llm-monitor/(main[.]js|style[.]css|api/(summary|nodes|sessions|pricing|refresh|recalculate|tools/(codex|claude_code|deepseek_harness|antigravity)/(detail|subscription)))?$ {
+location ~ ^/llm-monitor/(main[.]js|style[.]css|api/(summary|nodes|sessions|pricing|refresh|recalculate|leaderboard(/config)?|tools/(codex|claude_code|deepseek_harness|antigravity)/(detail|subscription)))?$ {
     # 在这里接入你的身份认证，例如 auth_request /auth;
     rewrite ^/llm-monitor/(.*)$ /$1 break;
     proxy_pass http://127.0.0.1:18765;
@@ -122,12 +123,32 @@ location ~ ^/llm-monitor/(main[.]js|style[.]css|api/(summary|nodes|sessions|pric
 location /llm-monitor/ { return 404; }
 ```
 
-订阅档位、历史订阅月和横评数据都经由已在白名单内的 `tools/{tool}/subscription` 返回，新增功能不需要扩大白名单。`tests/test_static_bundle.py` 会检查构建产物没有调用白名单以外的接口。
+订阅档位、历史订阅月和横评数据都经由已在白名单内的 `tools/{tool}/subscription` 返回；排行榜页面只用 `leaderboard` 与 `leaderboard/config`（移除成员也走 POST，代理不必放行 DELETE）。`tests/test_static_bundle.py` 会检查构建产物没有调用白名单以外的接口。
+
+**让公网上的好友加入排行榜（可选）**：好友的 Hub 需要能 POST 到你的 `/api/leaderboard/sync`。这个入口**不经过**你的统一登录、**不注入** API_KEY，由 Hub 自己校验房间密钥；只放行 POST，并限制体积与频率：
+
+```nginx
+# http 块
+limit_req_zone $binary_remote_addr zone=lb_sync:1m rate=20r/m;  # 在 Cloudflare 等 CDN 之后请改用真实访客 IP
+
+# server 块（精确匹配优先于上面的前缀规则）
+location = /llm-monitor/api/leaderboard/sync {
+    if ($request_method != POST) { return 405; }
+    limit_req zone=lb_sync burst=10 nodelay;
+    limit_req_status 429;
+    client_max_body_size 16k;
+    proxy_pass http://127.0.0.1:18765/api/leaderboard/sync;
+    proxy_set_header Cookie "";
+}
+```
+
+好友只在同一内网（如 Tailscale）时不需要这一步，直接填写 Hub 的内网地址即可。
 
 ## 界面导航
 
 - **用量概览**：今日、本月、历史累计、订阅性价比横评、实时额度与近期趋势，可按节点查看。
-- **各家详情**：切换四个工具；今日、本周、本月、累计和模型占比随所选节点变化，趋势图提供近 14 天、近 12 周、近 12 个月三种粒度。自然周按 Hub 时区从周一算到周日，与账号的 168 小时额度窗口分开统计。下方是本订阅月、额度窗口明细和历史订阅月对比。
+- **各家详情**：切换四个工具；今日、本周、本月、累计和模型占比随所选节点变化，趋势图提供近 14 天、近 12 周、近 12 个月三种粒度。自然周按 Hub 时区从周一算到周日，与账号的 168 小时额度窗口分开统计。订阅制工具下方是本订阅月、额度窗口明细和历史订阅月对比；按量计费的 DeepSeek Harness 只显示本月消耗、峰谷价分布和用量走势，没有档位、刷新日与防削减对比。
+- **排行榜**：联机好友的本月用量 PK，见下文「联机排行榜」。
 - **会话明细**：额外提供工具和模型筛选，切回概览时这些筛选不生效。
 - **定价管理**：维护单价、别名，重算历史费用。
 - 概览与详情可在 API 等价美金和 Token 之间切换，选择保存在浏览器。界面支持浅色 / 深色并适配移动端。
@@ -135,7 +156,7 @@ location /llm-monitor/ { return 404; }
 
 ## 订阅档位与防削减对比
 
-在「各家详情」的本订阅月卡片上，点击 **当前档位** 胶囊可查看档位历史、新增升 / 降档记录（档位名称、月费、生效日期、备注），点击 **每月 X 日刷新** 可修改订阅刷新日。首次启动时每个工具会写入一条默认档位（Codex「Plus $20」，Claude Code 与 Antigravity「Pro $20」，DeepSeek Harness「API 按量 $0」），生效日为最早用量所在订阅月的首日。
+在「各家详情」的本订阅月卡片上，点击 **当前档位** 胶囊可查看档位历史、新增升 / 降档记录（档位名称、月费、生效日期、备注），点击 **每月 X 日刷新** 可修改订阅刷新日。首次启动时每个工具会写入一条默认档位（Codex「Plus $20」，Claude Code 与 Antigravity「Pro $20」，DeepSeek Harness「API 按量 $0」），生效日为最早用量所在订阅月的首日。DeepSeek Harness 按量计费，没有订阅额度：接口返回 `metered: true`，固定按自然月统计，不接受刷新日修改，界面也不显示档位、刷新日和防削减对比。
 
 「历史周期防削减对比」卡片有三张图：**5 小时满额（按天）**、**每周满额（按周，一根柱一个 7 天窗口）**、**月等效消耗（按订阅月）**。前两张图的虚线是此前历史的基准中位数。实心柱为标准样本，浅色斜纹为近似 / 差分推算，虚线框加警示角标为异常窗口；悬停（移动端点按）可看到每个窗口的时间、使用率、推算依据和异常原因。右上角可在 **原始美金 | 每 $1 月费 | 折算 $20 基准档** 三种口径之间切换；**排除异常/重置窗口** 开关默认开启，关闭后图表、基准、订阅月中位数与环比都改用包含异常的全部窗口（选择保存在浏览器）。
 
@@ -167,6 +188,19 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 
 满额是按 API 等价美金估算的，模型构成、缓存命中率或价表变化也会带来波动，所以界面只提示「疑似」，请结合官方公告判断。修改单价后请「重算历史费用」，满额估算会随之更新。
 
+## 联机排行榜
+
+「排行榜」页按自然月（Hub 时区）比较联机成员的**本月等效美金**、**回本倍数**或**总 Token**，可切换月份、按单个工具筛选。前三名带名次徽章，自己的行高亮；每行有四家工具的消耗结构条（悬停或点按看各工具美金与 Token）、与第一名和与自己的差额、回本倍数和最后同步时间。
+
+开启方法：「排行榜 → 联机设置」。
+
+- **作为房主**：开启联机后自动生成房间密钥，点「复制邀请信息」把「房间地址 + 密钥」发给好友。房间地址默认取当前页面地址；好友不在同一内网时，请改成公网地址并按上文配置反向代理的联机入口。房主可以在设置里移除成员；对方仍持有密钥时会在下次同步重新出现，如需拒绝请「重置密钥」。
+- **加入好友房间**：粘贴好友发来的邀请文字（自动填好地址与密钥），点「保存并测试连通性」。之后 Hub 在后台每 5 分钟（可改为 15 分钟或 1 小时）推送一次本机最近 3 个自然月的汇总，同时拉回房间榜单；页面上的「立即同步」会马上推送一次。换房间或切换模式时会清空旧房间的成员记录。
+
+联机只交换这些字段：成员标识（随机生成）、昵称、月份、等效美金、Token、各工具的美金与 Token、月费与回本倍数（可在设置里关闭公开）、更新时间。房主按严格的字段白名单校验，多出任何字段（如项目名、会话 ID、主机名）整条拒收；单次请求体不超过 16 KiB、最多 3 个月；每个来源每分钟最多 30 次；房间最多 50 人；成员不能冒用房主的标识。房间密钥只用于 `/api/leaderboard/sync`，不能访问其他接口，也不能设置成与 API_KEY 相同。
+
+回本倍数 = 当月有用量、且月费大于 0 的工具的等效美金 ÷ 这些工具当月的加权月费；按量计费的工具（DeepSeek Harness）计入总美金，但不计入回本倍数。按回本倍数排序时，未公开月费或没有包月工具的成员列在「未参与排名」。
+
 ## 配置
 
 | 变量 | 默认值与用途 |
@@ -175,6 +209,7 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 | `API_KEY` | 默认为空，只适合可信本机。所有 API 使用 `Authorization: Bearer` 鉴权 |
 | `APP_TIMEZONE` | 系统时区。可设 `America/New_York`、`Asia/Shanghai` 等 IANA 名称 |
 | `DB_FILE` / `SYNC_PRICES` | `runtime/hub.db`。`SYNC_PRICES=0` 关闭自动下载价表 |
+| `LEADERBOARD_SYNC` | 默认 1。设为 0 时 Hub 不在后台定时向好友房间推送（「立即同步」仍可用） |
 | `HUB_URL` / `MACHINE_ID` | `http://127.0.0.1:18765` / 主机名。每台机器使用不同 ID |
 | `STATE_FILE` / `SYNC_SECONDS` | `runtime/state.json` / 60 秒 |
 | `EXPECTED_NODES` / `NODE_ALIASES` | 预期节点 ID（逗号分隔），从未接入的机器也会显示。别名格式 `PC-123=win-pc,server=linux`，只改变顶部显示 |
@@ -211,9 +246,13 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 | `GET /api/compare/subscriptions` | 四个工具的订阅性价比横评 |
 | `GET /api/pricing` · `POST /api/pricing` | 价表与本地覆盖 |
 | `POST /api/recalculate` · `POST /api/refresh` | 重算历史费用；请求各节点刷新额度（5 分钟冷却）。均接受空 JSON 对象 |
+| `GET /api/leaderboard` | 联机配置与某月榜单，可选 `month=YYYY-MM`、`sort=cost\|roi\|tokens`、`tool=all\|codex\|…`；返回名次、与第一名和与自己的差额 |
+| `POST /api/leaderboard/config` | 修改昵称、模式（`host` / `client`）、房间地址与密钥、同步间隔、是否公开月费与回本倍数；`{"regenerate_token": true}` 重置房间密钥，`{"sync_now": true}` 立即同步，`{"remove_peer": "…"}` 房主移除成员 |
+| `DELETE /api/leaderboard/entries/{peer_id}` | 房主移除成员（直连使用） |
+| `POST /api/leaderboard/sync` | **联机入口，只认房间密钥**（`X-Room-Token` 或 `Authorization: Bearer <房间密钥>`），不接受也不需要 API_KEY。接收成员的月度汇总并返回同月份的整个房间榜单 |
 | `POST /api/ingest` | 采集端上报（仅内网直连使用） |
 
-`tool` 取值为 `codex`、`claude_code`、`deepseek_harness`、`antigravity`。启用鉴权时所有 API 请求都必须携带 Bearer 密钥。
+`tool` 取值为 `codex`、`claude_code`、`deepseek_harness`、`antigravity`。启用鉴权时，除 `/api/leaderboard/sync` 外的所有 API 请求都必须携带 Bearer 密钥。
 
 ## 前端开发
 

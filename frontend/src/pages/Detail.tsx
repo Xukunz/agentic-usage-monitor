@@ -215,17 +215,21 @@ function SubscriptionCard({ d, tool, view }: { d: Detail; tool: Tool; view: Subs
   const meta = TOOL_META[tool];
   const p = periodProgress(sub, d.date, at, tz);
   const avg = p.elapsed > 0.2 ? sub.total.cost_usd / p.elapsed : null;
+  // 按量计费的工具没有档位与订阅刷新日，按自然月统计
+  const metered = sub.metered;
   return (
     <div class="card flex flex-col p-4 sm:p-5">
       <CardHeader
         icon={<CalendarRange size={15} />}
-        title="本订阅月等效美金"
-        subtitle="账号级统计 · 不受节点筛选影响"
+        title={metered ? "本月等效美金" : "本订阅月等效美金"}
+        subtitle={metered ? "按量计费 · 自然月 · 账号级统计" : "账号级统计 · 不受节点筛选影响"}
         actions={
-          <>
-            <PlanTag tool={tool} view={view} />
-            <RefreshDayTag tool={tool} day={sub.day} />
-          </>
+          metered ? undefined : (
+            <>
+              <PlanTag tool={tool} view={view} />
+              <RefreshDayTag tool={tool} day={sub.day} />
+            </>
+          )
         }
       />
       <div class="mt-4 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
@@ -272,7 +276,7 @@ function SubscriptionCard({ d, tool, view }: { d: Detail; tool: Tool; view: Subs
           <b class="font-semibold text-ink-2">
             <Countdown to={sub.next_reset} done="即将刷新" />
           </b>
-          后进入新订阅月
+          {metered ? "后进入下个月" : "后进入新订阅月"}
         </div>
       </div>
 
@@ -579,7 +583,7 @@ function PeakValleyCard({ d }: { d: Detail }) {
             value={scope}
             onChange={setScope}
             options={[
-              { value: "period", label: "本订阅月" },
+              { value: "period", label: "本月" },
               { value: "total", label: "历史累计" },
             ]}
           />
@@ -866,15 +870,19 @@ function DetailBody({ d, tool, m, refetch, view }: { d: Detail; tool: Tool; m: M
         <MiniKpi icon={<InfinityIcon size={14} />} label="历史累计" agg={d.total} m={m} />
       </div>
 
-      <SectionTitle>{dsh ? "峰谷价与订阅月" : "实时额度与订阅月"}</SectionTitle>
+      <SectionTitle>{dsh ? "峰谷价与本月消耗" : "实时额度与订阅月"}</SectionTitle>
       <div class={`grid gap-3 md:gap-4 ${dsh ? "lg:grid-cols-2" : "lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]"}`}>
         <SubscriptionCard d={d} tool={tool} view={view} />
         {dsh ? <PeakValleyCard d={d} /> : <QuotaPanel d={d} tool={tool} refetch={refetch} />}
       </div>
       {!dsh && <WindowHistoryCard groups={d.subscription.groups} tool={tool} />}
 
-      <SectionTitle>{dsh ? "历史订阅月" : "历史订阅月 · 防削减对比"}</SectionTitle>
-      <SubscriptionHistory tool={tool} view={view} />
+      {!d.subscription.metered && (
+        <>
+          <SectionTitle>历史订阅月 · 防削减对比</SectionTitle>
+          <SubscriptionHistory tool={tool} view={view} />
+        </>
+      )}
 
       <SectionTitle>用量走势与模型</SectionTitle>
       <div class="grid gap-3 md:gap-4 lg:grid-cols-[minmax(0,1.75fr)_minmax(320px,1fr)]">
@@ -891,7 +899,8 @@ export function DetailPage({ tool }: { tool: Tool }) {
   const key = detailKey(tool, machine);
   const q = useApi<Detail>(key, { refreshMs: 60_000 });
   const all = useApis<Detail>(TOOLS.map((t) => detailKey(t, machine)));
-  const sv = useApi<SubscriptionView>(subKey(tool), { refreshMs: 120_000 });
+  // 按量计费的工具（DeepSeek Harness）没有订阅档位与防削减对比，不请求订阅数据
+  const sv = useApi<SubscriptionView>(tool === "deepseek_harness" ? null : subKey(tool), { refreshMs: 120_000 });
   const view = sv.data && sv.data.tool === tool ? sv.data : undefined;
   // 切换工具时 useApi 会保留上一家的数据：只渲染与当前工具一致的数据
   const d = q.data && q.data.selected_tool === tool ? q.data : undefined;

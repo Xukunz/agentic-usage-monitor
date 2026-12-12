@@ -47,11 +47,21 @@ def test_bundle_has_no_root_relative_api_or_asset_paths():
 
 
 def test_bundle_only_calls_gateway_whitelisted_endpoints():
-    # 公网网关只放行固定的接口路径；档位、历史与横评都经由 tools/{tool}/subscription
+    # 公网网关只放行固定的接口路径；档位、历史与横评都经由 tools/{tool}/subscription，
+    # 排行榜只用 leaderboard 与 leaderboard/config（移除成员也走 POST，网关不放行 DELETE）；
+    # 联机同步由 Hub 在后台发起，前端不直接调用
     js = read("main.js")
-    for path in ("compare/subscriptions", "/history", "api/subscriptions", "ingest"):
+    for path in (
+        "compare/subscriptions",
+        "/history",
+        "api/subscriptions",
+        "ingest",
+        "leaderboard/sync",
+        "leaderboard/entries",
+    ):
         assert path not in js, path
     assert "/subscription" in js
+    assert "leaderboard/config" in js and "leaderboard?" in js
 
 
 def test_hub_serves_bundle(tmp_path, monkeypatch):

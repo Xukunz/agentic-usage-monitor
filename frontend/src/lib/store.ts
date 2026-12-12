@@ -5,7 +5,7 @@ import type { NodeInfo, NodeStatus, NodesResponse, Tool } from "./types";
 
 /* ───────────── 路由（hash，不改变网关可见的路径） ───────────── */
 
-export type Page = "overview" | "detail" | "sessions" | "pricing";
+export type Page = "overview" | "detail" | "leaderboard" | "sessions" | "pricing";
 export interface Route {
   page: Page;
   tool: Tool;
@@ -24,7 +24,7 @@ function readLastTool(): Tool {
 
 function parseHash(): Route {
   const [page, tool] = location.hash.replace(/^#\/?/, "").split("/");
-  const p: Page = (["overview", "detail", "sessions", "pricing"] as Page[]).includes(page as Page)
+  const p: Page = (["overview", "detail", "leaderboard", "sessions", "pricing"] as Page[]).includes(page as Page)
     ? (page as Page)
     : "overview";
   return { page: p, tool: tool && isTool(tool) ? tool : readLastTool() };

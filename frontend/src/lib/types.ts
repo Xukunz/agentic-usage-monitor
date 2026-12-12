@@ -111,6 +111,8 @@ export interface SubGroup {
 
 export interface Subscription {
   day: number;
+  /** 按量计费（如 DeepSeek Harness）：没有订阅刷新日与档位，按自然月统计 */
+  metered: boolean;
   start: string;
   end: string;
   next_reset: string;
@@ -388,6 +390,7 @@ export interface CompareRow {
 export interface SubscriptionView {
   tool: Tool;
   day: number;
+  metered: boolean;
   /** 按生效日期倒序 */
   plans: Plan[];
   current_plan: Plan | null;
@@ -400,4 +403,72 @@ export interface SubscriptionView {
   /** 细粒度序列：5h 按天、周按每个 7d 窗口 */
   granular: GranularGroup[];
   compare: CompareRow;
+}
+
+/* ───────────── 联机排行榜 ───────────── */
+
+export type LbSort = "cost" | "roi" | "tokens";
+export type LbTool = "all" | Tool;
+export type LbMode = "host" | "client";
+
+export interface LbToolUsage {
+  cost_usd: number;
+  tokens: number;
+}
+
+export interface LbEntry {
+  peer_id: string;
+  display_name: string;
+  month: string;
+  is_self: boolean;
+  total_cost_usd: number;
+  total_tokens: number;
+  by_tool: Partial<Record<Tool, LbToolUsage>>;
+  monthly_fee_usd: number | null;
+  roi: number | null;
+  updated_at: string;
+  /** 当前排序口径下的数值；未参与排名时为 null */
+  value: number | null;
+  rank: number | null;
+  gap_to_first?: number;
+  gap_to_self?: number | null;
+}
+
+export interface LbConfig {
+  enabled: boolean;
+  mode: LbMode;
+  peer_id: string;
+  display_name: string;
+  room_token: string;
+  remote_hub_url: string;
+  sync_interval_sec: number;
+  share_roi: boolean;
+  last_sync_at: string | null;
+  last_sync_ok: boolean | null;
+  last_sync_error: string | null;
+  updated_at: string;
+}
+
+export interface LbSync {
+  ok: boolean;
+  error: string | null;
+  members?: number | null;
+  at: string;
+  mode?: LbMode;
+}
+
+export interface LeaderboardView {
+  config: LbConfig;
+  month: string;
+  current_month: string;
+  months: string[];
+  sort: LbSort;
+  tool: LbTool;
+  members: number;
+  entries: LbEntry[];
+  unranked: LbEntry[];
+  limits: { max_body: number; max_peers: number; push_months: number };
+  server_time: string;
+  timezone: string;
+  sync?: LbSync | null;
 }

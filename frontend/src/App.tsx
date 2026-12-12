@@ -8,6 +8,7 @@ import { Overview } from "./pages/Overview";
 import { DetailPage } from "./pages/Detail";
 import { Sessions } from "./pages/Sessions";
 import { Pricing } from "./pages/Pricing";
+import { Leaderboard } from "./pages/Leaderboard";
 
 export function App() {
   useEffect(() => {
@@ -38,6 +39,7 @@ export function App() {
         <div key={r.page} class="anim-fade-up">
           {r.page === "overview" && <Overview />}
           {r.page === "detail" && <DetailPage tool={r.tool} />}
+          {r.page === "leaderboard" && <Leaderboard />}
           {r.page === "sessions" && <Sessions />}
           {r.page === "pricing" && <Pricing />}
         </div>

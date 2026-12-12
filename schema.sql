@@ -20,3 +20,14 @@ CREATE TABLE IF NOT EXISTS subscription_plans(
  id INTEGER PRIMARY KEY AUTOINCREMENT, tool TEXT NOT NULL, plan_name TEXT NOT NULL,
  monthly_fee_usd REAL NOT NULL DEFAULT 0, effective_from TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
  created_at TEXT NOT NULL, UNIQUE(tool, effective_from));
+CREATE TABLE IF NOT EXISTS leaderboard_config(
+ id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL DEFAULT 0,
+ mode TEXT NOT NULL DEFAULT 'host' CHECK (mode IN ('host','client')), peer_id TEXT NOT NULL,
+ display_name TEXT NOT NULL, room_token TEXT NOT NULL DEFAULT '', remote_hub_url TEXT NOT NULL DEFAULT '',
+ sync_interval_sec INTEGER NOT NULL DEFAULT 300, share_roi INTEGER NOT NULL DEFAULT 1,
+ last_sync_at TEXT, last_sync_ok INTEGER, last_sync_error TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS leaderboard_entries(
+ peer_id TEXT NOT NULL, month TEXT NOT NULL, display_name TEXT NOT NULL, is_self INTEGER NOT NULL DEFAULT 0,
+ total_cost_usd REAL NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, by_tool_json TEXT NOT NULL DEFAULT '{}',
+ monthly_fee_usd REAL, roi REAL, updated_at TEXT NOT NULL, PRIMARY KEY(peer_id, month));
+CREATE INDEX IF NOT EXISTS leaderboard_by_month ON leaderboard_entries(month);

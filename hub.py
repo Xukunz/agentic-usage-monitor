@@ -1,18 +1,22 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import secrets
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 from calendar import monthrange
+from collections import deque
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import (
@@ -20,11 +24,13 @@ from pydantic import (
     BaseModel,
     Field,
     StringConstraints,
+    ValidationError,
     field_validator,
     model_validator,
 )
 from tzlocal import get_localzone
 
+import leaderboard as lb
 import plans
 import pricing
 from adapters import is_auto_review, iso
@@ -95,11 +101,14 @@ async def lifespan(app):
             )
         pricing.init_prices(db)
         seed_plans(db, datetime.now(UTC))
-    task = (
-        asyncio.create_task(daily()) if os.getenv("SYNC_PRICES", "1") != "0" else None
-    )
+        lb_config(db)
+    tasks = []
+    if os.getenv("SYNC_PRICES", "1") != "0":
+        tasks.append(asyncio.create_task(daily()))
+    if os.getenv("LEADERBOARD_SYNC", "1") != "0":
+        tasks.append(asyncio.create_task(leaderboard_loop()))
     yield
-    if task:
+    for task in tasks:
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
@@ -110,8 +119,10 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 
 @app.middleware("http")
 async def auth(req: Request, call_next):
+    # 联机同步接口只认房间密钥（在接口内校验），不接受也不需要 API_KEY
     if (
         req.url.path.startswith("/api/")
+        and req.url.path != lb.SYNC_PATH
         and KEY
         and not secrets.compare_digest(
             req.headers.get("authorization", "").encode(), ("Bearer " + KEY).encode()
@@ -461,6 +472,9 @@ class SubscriptionUpdate(BaseModel):
         return self
 
 
+# 按量计费、没有订阅额度的工具：不设订阅刷新日（固定按自然月），不参与防削减对比
+METERED = ("deepseek_harness",)
+
 POOLS = {
     "codex": [""],
     "claude_code": [""],
@@ -471,6 +485,8 @@ PLAN_COLUMNS = "id,tool,plan_name,monthly_fee_usd,effective_from,note,created_at
 
 
 def billing_day(db, tool):
+    if tool in METERED:
+        return 1
     row = db.execute(
         "select value from settings where key=?", ("subscription_day:" + tool,)
     ).fetchone()
@@ -581,6 +597,8 @@ def get_subscription(tool: Tool):
 
 @app.post("/api/tools/{tool}/subscription")
 def set_subscription(tool: Tool, change: SubscriptionUpdate):
+    if change.day is not None and tool in METERED:
+        raise HTTPException(400, "按量计费的工具没有订阅刷新日")
     with connect() as db:
         db.execute("begin immediate")
         if change.delete_plan is not None:
@@ -733,6 +751,7 @@ def subscription_usage(db, tool, now):
             )
     return {
         "day": day,
+        "metered": tool in METERED,
         "start": start.date().isoformat(),
         "end": (end.date() - timedelta(days=1)).isoformat(),
         "next_reset": iso(end),
@@ -1032,6 +1051,7 @@ def subscription_view(db, tool, now):
     return {
         "tool": tool,
         "day": billing_day(db, tool),
+        "metered": tool in METERED,
         "plans": book[::-1],
         "current_plan": plan,
         "baseline_fee": plans.BASELINE_FEE,
@@ -1183,6 +1203,509 @@ def sessions(
                 1, g["tokens"] - g["output_tokens"]
             )
         return list(groups.values())
+
+
+# ───────────── 联机排行榜 ─────────────
+# 只交换脱敏后的自然月汇总（见 leaderboard.py）。房主模式下 /api/leaderboard/sync 用房间密钥鉴权，
+# 接收成员推送并返回整个房间；加入模式下本机定时把自己的汇总推送到好友的 Hub。
+
+LB_RATE = (30, 60.0)  # 每个来源 60 秒内最多 30 次同步请求（含鉴权失败）
+LB_RESPONSE_MAX = 512 * 1024
+_lb_hits: dict[str, deque] = {}
+LB_SYNC_ERRORS = {
+    401: "房间密钥不正确",
+    403: "房间已满，或对方拒绝了这名成员",
+    404: "对方没有开启房间，或房间地址不对",
+    409: "成员标识与房主冲突",
+    413: "同步数据过大",
+    415: "对方 Hub 拒绝了请求格式",
+    422: "对方 Hub 拒绝了同步数据（版本可能不一致）",
+    429: "同步过于频繁，请稍后再试",
+}
+LB_ROW = "peer_id,month,display_name,is_self,total_cost_usd,total_tokens,by_tool_json,monthly_fee_usd,roi,updated_at"
+LB_TOOL = Literal["all", "codex", "claude_code", "deepseek_harness", "antigravity"]
+
+
+def lb_config(db):
+    row = db.execute("select * from leaderboard_config where id=1").fetchone()
+    if row is None:
+        pid = lb.new_peer_id()
+        db.execute(
+            "insert or ignore into leaderboard_config(id,peer_id,display_name,sync_interval_sec,updated_at) values(1,?,?,?,?)",
+            (pid, lb.default_name(pid), lb.DEFAULT_INTERVAL, iso(datetime.now(UTC))),
+        )
+        row = db.execute("select * from leaderboard_config where id=1").fetchone()
+    c = dict(row)
+    c.pop("id")
+    for k in ("enabled", "share_roi"):
+        c[k] = bool(c[k])
+    if c["last_sync_ok"] is not None:
+        c["last_sync_ok"] = bool(c["last_sync_ok"])
+    return c
+
+
+def lb_current(now):
+    return lb.month_of(now.astimezone(TZ).date())
+
+
+def lb_upsert(db, e, is_self):
+    db.execute(
+        f"insert into leaderboard_entries({LB_ROW}) values(?,?,?,?,?,?,?,?,?,?) "
+        "on conflict(peer_id,month) do update set display_name=excluded.display_name,is_self=excluded.is_self,"
+        "total_cost_usd=excluded.total_cost_usd,total_tokens=excluded.total_tokens,by_tool_json=excluded.by_tool_json,"
+        "monthly_fee_usd=excluded.monthly_fee_usd,roi=excluded.roi,updated_at=excluded.updated_at",
+        (
+            e["peer_id"],
+            e["month"],
+            e["display_name"],
+            int(is_self),
+            e["total_cost_usd"],
+            e["total_tokens"],
+            json.dumps(e["by_tool"], separators=(",", ":"), sort_keys=True),
+            e["monthly_fee_usd"],
+            e["roi"],
+            e["updated_at"],
+        ),
+    )
+
+
+def lb_entry(r):
+    return {
+        "peer_id": r["peer_id"],
+        "display_name": r["display_name"],
+        "month": r["month"],
+        "is_self": bool(r["is_self"]),
+        "total_cost_usd": r["total_cost_usd"],
+        "total_tokens": r["total_tokens"],
+        "by_tool": json.loads(r["by_tool_json"]),
+        "monthly_fee_usd": r["monthly_fee_usd"],
+        "roi": r["roi"],
+        "updated_at": r["updated_at"],
+    }
+
+
+def lb_rows(db, months):
+    marks = ",".join("?" * len(months))
+    return [
+        lb_entry(r)
+        for r in db.execute(
+            f"select {LB_ROW} from leaderboard_entries where month in ({marks}) order by month,peer_id",
+            list(months),
+        )
+    ]
+
+
+def lb_self(db, cfg, months, now):
+    """按本机数据重算自己在这些自然月的汇总并写入榜单。"""
+    cols = "+".join(pricing.TOKENS)
+    out = []
+    for month in months:
+        start = lb.month_start(month, TZ)
+        end = lb.month_start(lb.shift(month, 1), TZ)
+        usage = {
+            r[0]: (r[1], r[2])
+            for r in db.execute(
+                f"select tool,coalesce(sum(cost_usd),0),coalesce(sum({cols}),0) from usage_events "
+                "where timestamp>=? and timestamp<? group by tool",
+                (iso(start), iso(end)),
+            )
+        }
+        fees = {
+            t: plans.effective_fee(plan_rows(db, t), start.date(), end.date())
+            for t in usage
+        }
+        e = lb.build_entry(
+            cfg["peer_id"],
+            cfg["display_name"],
+            month,
+            usage,
+            fees,
+            cfg["share_roi"],
+            now,
+        )
+        lb_upsert(db, e, True)
+        out.append(e)
+    return out
+
+
+def lb_months(db, current):
+    first = db.execute("select min(timestamp) from usage_events").fetchone()[0]
+    oldest = lb.shift(current, 1 - lb.HISTORY_MONTHS)
+    start = (
+        max(oldest, lb.month_of(datetime.fromisoformat(first).astimezone(TZ).date()))
+        if first
+        else current
+    )
+    months, m = set(), current
+    while m >= start:
+        months.add(m)
+        m = lb.shift(m, -1)
+    months |= {
+        r[0] for r in db.execute("select distinct month from leaderboard_entries")
+    }
+    return sorted(months, reverse=True)
+
+
+def lb_view(db, month, sort, tool, now):
+    cfg = lb_config(db)
+    current = lb_current(now)
+    lb_self(db, cfg, sorted({month, current}), now)
+    rows = lb_rows(db, [month])
+    ranked, unranked = lb.rank(rows, sort, tool, cfg["peer_id"])
+    return {
+        "config": cfg,
+        "month": month,
+        "current_month": current,
+        "months": lb_months(db, current),
+        "sort": sort,
+        "tool": tool,
+        "members": len(rows),
+        "entries": ranked,
+        "unranked": unranked,
+        "limits": {
+            "max_body": lb.MAX_BODY,
+            "max_peers": lb.MAX_PEERS,
+            "push_months": lb.PUSH_MONTHS,
+        },
+        "sync_path": lb.SYNC_PATH,
+        "server_time": iso(now),
+        "timezone": str(TZ),
+    }
+
+
+def lb_remove(db, cfg, peer_id):
+    if cfg["mode"] != "host":
+        raise HTTPException(409, "只有房主可以移除成员")
+    if peer_id == cfg["peer_id"]:
+        raise HTTPException(400, "不能移除自己")
+    n = db.execute(
+        "delete from leaderboard_entries where peer_id=? and is_self=0", (peer_id,)
+    ).rowcount
+    if not n:
+        raise HTTPException(404, "没有这名成员")
+    return n
+
+
+@app.get("/api/leaderboard")
+def get_leaderboard(
+    month: Annotated[str, Query(pattern=lb.MONTH_PATTERN)] | None = None,
+    sort: lb.Sort = "cost",
+    tool: LB_TOOL = "all",
+):
+    now = datetime.now(UTC)
+    with connect() as db:
+        db.execute("begin immediate")
+        return lb_view(db, month or lb_current(now), sort, tool, now)
+
+
+@app.post("/api/leaderboard/config")
+def set_leaderboard(c: lb.ConfigIn):
+    now = datetime.now(UTC)
+    with connect() as db:
+        db.execute("begin immediate")
+        cfg = lb_config(db)
+        if c.remove_peer is not None:
+            lb_remove(db, cfg, c.remove_peer)
+        new = dict(cfg)
+        for k in (
+            "enabled",
+            "mode",
+            "display_name",
+            "remote_hub_url",
+            "sync_interval_sec",
+            "share_roi",
+            "room_token",
+        ):
+            if getattr(c, k) is not None:
+                new[k] = getattr(c, k)
+        if c.regenerate_token or (
+            new["mode"] == "host" and new["enabled"] and not new["room_token"]
+        ):
+            new["room_token"] = lb.new_token()
+        if (
+            KEY
+            and new["room_token"]
+            and secrets.compare_digest(new["room_token"].encode(), KEY.encode())
+        ):
+            raise HTTPException(400, "房间密钥不能与 Hub 的 API_KEY 相同")
+        joining = new["mode"] == "client" and new["enabled"]
+        if joining and not (new["remote_hub_url"] and new["room_token"]):
+            raise HTTPException(400, "加入好友房间需要填写房间地址和房间密钥")
+        moved = new["mode"] != cfg["mode"] or (
+            new["mode"] == "client"
+            and (
+                new["remote_hub_url"] != cfg["remote_hub_url"]
+                or new["room_token"] != cfg["room_token"]
+            )
+        )
+        if moved:
+            # 换了房间：旧房间的成员记录不再有效
+            db.execute("delete from leaderboard_entries where is_self=0")
+            new.update(last_sync_at=None, last_sync_ok=None, last_sync_error=None)
+        db.execute(
+            "update leaderboard_config set enabled=?,mode=?,display_name=?,room_token=?,remote_hub_url=?,"
+            "sync_interval_sec=?,share_roi=?,last_sync_at=?,last_sync_ok=?,last_sync_error=?,updated_at=? where id=1",
+            (
+                int(new["enabled"]),
+                new["mode"],
+                new["display_name"],
+                new["room_token"],
+                new["remote_hub_url"],
+                new["sync_interval_sec"],
+                int(new["share_roi"]),
+                new["last_sync_at"],
+                new["last_sync_ok"],
+                new["last_sync_error"],
+                iso(now),
+            ),
+        )
+        db.execute(
+            "update leaderboard_entries set display_name=? where is_self=1",
+            (new["display_name"],),
+        )
+    sync = None
+    if joining and (c.sync_now or moved or not cfg["enabled"]):
+        sync = lb_client_sync()
+    elif c.sync_now:
+        sync = {"ok": True, "error": None, "at": iso(now), "mode": new["mode"]}
+    with connect() as db:
+        db.execute("begin immediate")
+        return {**lb_view(db, lb_current(now), "cost", "all", now), "sync": sync}
+
+
+@app.delete("/api/leaderboard/entries/{peer_id}")
+def delete_leaderboard_entry(
+    peer_id: Annotated[str, StringConstraints(pattern=lb.PEER_PATTERN)],
+):
+    with connect() as db:
+        db.execute("begin immediate")
+        return {"removed": lb_remove(db, lb_config(db), peer_id)}
+
+
+def lb_allow(key):
+    now = time.monotonic()
+    q = _lb_hits.setdefault(key, deque())
+    while q and now - q[0] > LB_RATE[1]:
+        q.popleft()
+    if len(q) >= LB_RATE[0]:
+        return False
+    q.append(now)
+    if len(_lb_hits) > 1000:
+        for k in [k for k, v in _lb_hits.items() if not v]:
+            _lb_hits.pop(k, None)
+    return True
+
+
+def lb_token(req):
+    token = req.headers.get("x-room-token", "")
+    auth = req.headers.get("authorization", "")
+    if not token and auth[:7].lower() == "bearer ":
+        token = auth[7:]
+    return token.strip()
+
+
+def lb_denied(token):
+    """房主模式下校验房间密钥；返回 (状态码, 说明) 或 None。"""
+    with connect() as db:
+        cfg = lb_config(db)
+    if not (cfg["enabled"] and cfg["mode"] == "host" and cfg["room_token"]):
+        return 404, "房间未开启"
+    if not token or not secrets.compare_digest(
+        token.encode(), cfg["room_token"].encode()
+    ):
+        return 401, "房间密钥不正确"
+    return None
+
+
+def lb_receive(token, sync):
+    now = datetime.now(UTC)
+    with connect() as db:
+        db.execute("begin immediate")
+        cfg = lb_config(db)
+        if not (
+            cfg["enabled"]
+            and cfg["mode"] == "host"
+            and secrets.compare_digest(token.encode(), cfg["room_token"].encode())
+        ):
+            raise HTTPException(401, "房间密钥不正确")
+        current = lb_current(now)
+        peer = sync.entries[0].peer_id
+        if peer == cfg["peer_id"]:
+            raise HTTPException(409, "成员标识与房主冲突")
+        months = sorted({e.month for e in sync.entries})
+        if not all(lb.accepts(m, current) for m in months):
+            raise HTTPException(422, "只接受最近 12 个月的汇总")
+        known = {
+            r[0] for r in db.execute("select distinct peer_id from leaderboard_entries")
+        }
+        if peer not in known and len(known | {cfg["peer_id"]}) >= lb.MAX_PEERS:
+            raise HTTPException(403, "房间已满")
+        for e in sync.entries:
+            row = e.model_dump(mode="json")
+            row["updated_at"] = iso(now)
+            lb_upsert(db, row, False)
+        lb_self(db, cfg, months, now)
+        entries = [lb.public(e) for e in lb_rows(db, months)]
+        return {
+            "ok": True,
+            "host": cfg["display_name"],
+            "months": months,
+            "entries": entries,
+            "server_time": iso(now),
+        }
+
+
+@app.post(lb.SYNC_PATH)
+async def leaderboard_sync(req: Request):
+    source = (
+        f"{req.client.host if req.client else ''}|{req.headers.get('x-real-ip', '')}"
+    )
+    if not lb_allow(source):
+        return JSONResponse({"detail": "同步过于频繁，请稍后再试"}, 429)
+    length = req.headers.get("content-length", "")
+    if length and (not length.isdigit() or int(length) > lb.MAX_BODY):
+        return JSONResponse({"detail": "同步数据过大"}, 413)
+    token = lb_token(req)
+    denied = await asyncio.to_thread(lb_denied, token)
+    if denied:
+        return JSONResponse({"detail": denied[1]}, denied[0])
+    body = bytearray()
+    async for chunk in req.stream():
+        body += chunk
+        if len(body) > lb.MAX_BODY:
+            return JSONResponse({"detail": "同步数据过大"}, 413)
+    try:
+        sync = lb.parse_sync(json.loads(body))
+    except ValueError as ex:
+        errors = (
+            [{"loc": e["loc"], "msg": e["msg"]} for e in ex.errors()]
+            if isinstance(ex, ValidationError)
+            else "请求体不是有效的 JSON"
+        )
+        return JSONResponse({"detail": errors}, 422)
+    try:
+        return await asyncio.to_thread(lb_receive, token, sync)
+    except HTTPException as ex:
+        return JSONResponse({"detail": ex.detail}, ex.status_code)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def room_post(url, token, body):
+    """向房主的 Hub 推送本机汇总；返回 (状态码, JSON 或 None)。不跟随重定向（登录页）。"""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body, separators=(",", ":")).encode(),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + token,
+            "User-Agent": "kedu-leaderboard/1",
+        },
+    )
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=15) as r:
+            raw = r.read(LB_RESPONSE_MAX + 1)
+            if len(raw) > LB_RESPONSE_MAX:
+                raise ValueError("房间返回的数据过大")
+            return r.status, json.loads(raw)
+    except urllib.error.HTTPError as ex:
+        return ex.code, None
+
+
+def lb_room(data):
+    """校验房主返回的房间榜单，只保留合法的脱敏记录。"""
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise TypeError("房间返回的数据格式不正确")
+    months = [m for m in data.get("months", []) if lb.is_month(m)][: lb.MAX_MONTHS]
+    entries = []
+    for raw in data["entries"][: lb.MAX_PEERS * lb.MAX_MONTHS]:
+        try:
+            entries.append(lb.PeerMonth.model_validate(raw).model_dump(mode="json"))
+        except ValidationError:
+            continue
+    return months, [e for e in entries if e["month"] in months]
+
+
+def lb_client_sync():
+    """加入模式：推送本机最近几个月的汇总，并用房间返回的榜单替换本地的成员记录。"""
+    now = datetime.now(UTC)
+    with connect() as db:
+        db.execute("begin immediate")
+        cfg = lb_config(db)
+        if not (cfg["enabled"] and cfg["mode"] == "client"):
+            return {"ok": False, "error": "未开启加入模式", "at": iso(now)}
+        mine = lb_self(db, cfg, lb.recent(lb_current(now), lb.PUSH_MONTHS), now)
+    error = got = None
+    try:
+        status, data = room_post(
+            lb.sync_url(cfg["remote_hub_url"]),
+            cfg["room_token"],
+            {"entries": [lb.public(e) for e in mine]},
+        )
+        if 300 <= status < 400:
+            error = "房间地址发生了跳转（可能需要登录），请使用房主提供的联机地址"
+        elif status != 200:
+            error = LB_SYNC_ERRORS.get(status, f"房间返回 HTTP {status}")
+        else:
+            got = lb_room(data)
+    except (OSError, ValueError, TypeError) as ex:
+        reason = getattr(ex, "reason", None) or type(ex).__name__
+        error = f"无法连接房间：{str(reason)[:120]}"
+    members = None
+    with connect() as db:
+        db.execute("begin immediate")
+        cur = lb_config(db)
+        same = (cur["mode"], cur["remote_hub_url"], cur["room_token"]) == (
+            "client",
+            cfg["remote_hub_url"],
+            cfg["room_token"],
+        )
+        if got and same:
+            months, entries = got
+            for m in months:
+                db.execute(
+                    "delete from leaderboard_entries where month=? and is_self=0", (m,)
+                )
+            for e in entries:
+                if e["peer_id"] != cfg["peer_id"]:
+                    lb_upsert(db, e, False)
+            members = len({e["peer_id"] for e in entries} | {cfg["peer_id"]})
+        if same:
+            db.execute(
+                "update leaderboard_config set last_sync_at=?,last_sync_ok=?,last_sync_error=? where id=1",
+                (iso(now), int(error is None), error),
+            )
+    return {"ok": error is None, "error": error, "members": members, "at": iso(now)}
+
+
+def lb_due():
+    with connect() as db:
+        cfg = lb_config(db)
+    if not (cfg["enabled"] and cfg["mode"] == "client"):
+        return False
+    last = cfg["last_sync_at"]
+    return (
+        last is None
+        or (datetime.now(UTC) - datetime.fromisoformat(last)).total_seconds()
+        >= cfg["sync_interval_sec"]
+    )
+
+
+async def leaderboard_loop():
+    while True:
+        await asyncio.sleep(30)
+        try:
+            if await asyncio.to_thread(lb_due):
+                await asyncio.to_thread(lb_client_sync)
+        except (OSError, ValueError, sqlite3.Error) as ex:
+            logging.getLogger(__name__).warning(
+                "Leaderboard sync skipped: %s", type(ex).__name__
+            )
 
 
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True))

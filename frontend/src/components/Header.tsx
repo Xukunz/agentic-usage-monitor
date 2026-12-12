@@ -1,4 +1,4 @@
-import { KeyRound, Layers, LayoutDashboard, ListTree, Moon, Sun, Tags, WifiOff, type LucideIcon } from "lucide-preact";
+import { KeyRound, Layers, LayoutDashboard, ListTree, Moon, Sun, Tags, Trophy, WifiOff, type LucideIcon } from "lucide-preact";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { authRequired, GATEWAY } from "../lib/api";
 import { fmtAgoShort, fmtFullDateTime, fmtInt } from "../lib/format";
@@ -22,6 +22,7 @@ import { Popover } from "./ui";
 export const NAV: { page: Page; label: string; icon: LucideIcon }[] = [
   { page: "overview", label: "用量概览", icon: LayoutDashboard },
   { page: "detail", label: "各家详情", icon: Layers },
+  { page: "leaderboard", label: "排行榜", icon: Trophy },
   { page: "sessions", label: "会话明细", icon: ListTree },
   { page: "pricing", label: "定价管理", icon: Tags },
 ];
@@ -71,7 +72,7 @@ export function MobileTabBar() {
       class="glass pb-safe fixed inset-x-0 bottom-0 z-40 border-t border-line md:hidden"
       aria-label="主导航"
     >
-      <div class="mx-auto grid h-[58px] max-w-md grid-cols-4">
+      <div class="mx-auto grid h-[58px] max-w-md grid-cols-5">
         {NAV.map(({ page, label, icon: Icon }) => {
           const on = active === page;
           return (
