@@ -419,6 +419,59 @@
     border: 1px solid var(--line);
     white-space: nowrap;
   }
+  /* 轻量开关（如「排除异常/重置窗口」），与分段控件同高 */
+  .switch-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 32px;
+    padding: 0 10px 0 8px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--ink-2);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background 0.15s,
+      border-color 0.15s,
+      color 0.15s;
+  }
+  .switch-chip:hover {
+    color: var(--ink);
+    border-color: var(--line-2);
+  }
+  .switch-track {
+    position: relative;
+    width: 26px;
+    height: 15px;
+    flex: none;
+    border-radius: 99px;
+    background: var(--line-2);
+    transition: background 0.18s;
+  }
+  .switch-knob {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 11px;
+    height: 11px;
+    border-radius: 99px;
+    background: var(--surface);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+    transition: transform 0.18s;
+  }
+  .switch-chip[aria-checked="true"] {
+    color: var(--ink);
+  }
+  .switch-chip[aria-checked="true"] .switch-track {
+    background: var(--ink);
+  }
+  .switch-chip[aria-checked="true"] .switch-knob {
+    transform: translateX(11px);
+  }
   .chip-mono {
     font-family: var(--font-mono);
     font-size: 11.5px;

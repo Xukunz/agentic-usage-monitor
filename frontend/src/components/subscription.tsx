@@ -14,12 +14,27 @@ import {
 import type { ComponentChildren } from "preact";
 import { useRef, useState } from "preact/hooks";
 import { api, ApiError } from "../lib/api";
-import { fmtDayLabel, fmtInt, fmtPct, fmtShortDay, fmtUsd, fmtUsdAxis } from "../lib/format";
+import { dayKey, fmtClock, fmtDayLabel, fmtInt, fmtPct, fmtShortDay, fmtUsd, fmtUsdAxis, weekday } from "../lib/format";
 import { invalidateAll, useApis } from "../lib/query";
-import { hubDate } from "../lib/store";
+import { hubDate, timezone } from "../lib/store";
 import { poolLabel, QUOTA_TOOLS, TOOL_META } from "../lib/tools";
-import type { CompareRow, CompareWindow, HistoryMonth, Plan, SubscriptionView, Tool, WindowKey, WindowStats } from "../lib/types";
-import { BarChart } from "./charts";
+import type {
+  AnomalyType,
+  CompareRow,
+  CompareWindow,
+  EstimationMode,
+  HistoryMonth,
+  HistoryWindow,
+  MonthWindowStats,
+  Plan,
+  Series,
+  SeriesPoint,
+  SubscriptionView,
+  Tool,
+  WindowKey,
+  WindowStats,
+} from "../lib/types";
+import { BarChart, type BarVariant } from "./charts";
 import { SectionTitle } from "./common";
 import { BrandTile } from "./icons";
 import { toast } from "./toast";
@@ -341,31 +356,276 @@ export function PlanTag({ tool, view }: { tool: Tool; view: SubscriptionView | u
 
 /* ───────────── 历史订阅月 · 防削减对比 ───────────── */
 
-function sufficient(view: SubscriptionView, months: HistoryMonth[], gi: number, w: WindowKey, m: HistoryMonth) {
-  const s = m.groups[gi]?.[w];
+/** 「排除异常/重置窗口」开关：默认开启，选择保存在浏览器 */
+function readExclude(): boolean {
+  try {
+    return localStorage.getItem("kedu:exclude-anomalies") !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export const excludeAnomalies = signal<boolean>(readExclude());
+
+function setExclude(v: boolean) {
+  excludeAnomalies.value = v;
+  try {
+    localStorage.setItem("kedu:exclude-anomalies", v ? "1" : "0");
+  } catch {
+    /* ignore */
+  }
+}
+
+type Variant = "clean" | "all";
+
+const MODE_LABEL: Record<EstimationMode, string> = {
+  standard: "标准样本",
+  approx: "近似推算",
+  delta_approx: "差分推算",
+};
+
+const ANOMALY_LABEL: Record<AnomalyType, string> = {
+  mid_window_reset: "官方中途重置",
+  outlier: "离群窗口",
+};
+
+type Leveled = { value: number | null; per_dollar: number | null; per_20: number | null };
+
+function levelValue(l: Leveled | null | undefined, n: Norm): number | null {
+  if (!l) return null;
+  return n === "raw" ? l.value : n === "per1" ? l.per_dollar : l.per_20;
+}
+
+const NORM_SUFFIX: Record<Norm, string> = { raw: "", per1: " · 每 $1", per20: " · 折 $20" };
+
+function monthStats(s: MonthWindowStats | undefined, vk: Variant): WindowStats | undefined {
+  return vk === "all" ? s?.all : s;
+}
+
+function sufficient(view: SubscriptionView, months: HistoryMonth[], gi: number, w: WindowKey, m: HistoryMonth, vk: Variant) {
+  const s = monthStats(m.groups[gi]?.[w], vk);
   if (!s || s.mom == null || !s.mom_base) return false;
-  const base = months.find((x) => x.start === s.mom_base)?.groups[gi]?.[w];
+  const base = monthStats(months.find((x) => x.start === s.mom_base)?.groups[gi]?.[w], vk);
   const min = view.min_samples[w];
   return s.normalized_samples >= min && !!base && base.normalized_samples >= min;
 }
 
-function MonthTip({ m, gi, n, kind }: { m: HistoryMonth; gi: number; n: Norm; kind: WindowKey | "spend" }) {
-  const rows: [string, ComponentChildren][] = [["档位", `${planLabel(m.plan)}${m.plan_changes.length ? " · 期内换档" : ""}`]];
-  if (kind === "spend") {
-    rows.push(["等价美金", fmtUsd(m.cost_usd)], ["回本倍数", fmtX(m.roi)]);
-    if (m.current && m.projected_roi != null) rows.push(["预计整月", fmtX(m.projected_roi)]);
-  } else {
-    const s = m.groups[gi]?.[kind];
-    if (!s || !s.samples) rows.push(["满额样本", "无（需使用率 ≥ 5% 的完整窗口）"]);
-    else {
-      rows.push(
-        ["满额中位数", `${fmtUsd(s.median)} · ${s.samples} 样本`],
-        ["每 $1 月费", s.per_dollar != null ? fmtUsd(s.per_dollar) : "—"],
-        ["折算 $20 档", s.per_20 != null ? fmtUsd(s.per_20) : "—"],
-      );
-      if (s.mom != null) rows.push(["环比", <Delta v={s.mom} />]);
-    }
-  }
+function ExcludeSwitch() {
+  const on = excludeAnomalies.value;
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      class="switch-chip"
+      title={on ? "无法挽救的中途重置与离群窗口不参与基准、中位数和环比；点击改为包含全部窗口" : "当前包含全部窗口；点击排除异常与重置窗口"}
+      onClick={() => setExclude(!on)}
+    >
+      <span class="switch-track" aria-hidden="true">
+        <span class="switch-knob" />
+      </span>
+      排除异常/重置窗口
+    </button>
+  );
+}
+
+function ModeTag({ mode, anomaly }: { mode: EstimationMode | null; anomaly?: AnomalyType | null }) {
+  if (anomaly && !mode) return <span class="chip tone-bad !h-[18px] !px-1.5 !text-[10.5px]">{ANOMALY_LABEL[anomaly]}</span>;
+  if (!mode) return null;
+  const tone = mode === "standard" ? "" : "tone-warn";
+  return <span class={`chip ${tone} !h-[18px] !px-1.5 !text-[10.5px]`}>{MODE_LABEL[mode]}</span>;
+}
+
+function WindowLine({ w, n, kind, tz }: { w: HistoryWindow; n: Norm; kind: WindowKey; tz: string }) {
+  const range =
+    kind === "5h"
+      ? `${fmtClock(w.start, tz, false)}–${fmtClock(w.end, tz, false)}`
+      : `${fmtShortDay(dayKey(w.start, tz))} → ${fmtShortDay(dayKey(w.end, tz))}`;
+  const v = levelValue(w, n);
+  return (
+    <div class={`rounded-md border px-2 py-1.5 ${w.excluded ? "border-dashed border-[color-mix(in_oklab,var(--bad-fill)_45%,transparent)]" : "border-line"}`}>
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-medium tabular-nums">
+          {range}
+          {w.current && <span class="ml-1 text-ink-3">进行中</span>}
+        </span>
+        <span class="flex items-center gap-1">
+          <ModeTag mode={w.estimation_mode} anomaly={w.anomaly_type} />
+          {w.anomaly_type && w.estimation_mode && <span class="chip tone-bad !h-[18px] !px-1.5 !text-[10.5px]">{ANOMALY_LABEL[w.anomaly_type]}</span>}
+        </span>
+      </div>
+      <div class="mt-0.5 flex items-center justify-between gap-2 text-ink-3">
+        <span>
+          已用 {w.used_percent != null ? `${w.used_percent}%` : "—"}
+          {w.cost_usd != null && ` · ${fmtUsd(w.cost_usd)}`}
+        </span>
+        <b class={`font-semibold ${w.excluded ? "text-ink-3 line-through decoration-1" : "text-ink"}`}>{v != null ? fmtUsd(v) : "—"}</b>
+      </div>
+      {w.anomaly_reason ? (
+        <div class="mt-0.5 leading-snug text-bad">{w.anomaly_reason}</div>
+      ) : (
+        w.basis && w.estimation_mode !== "standard" && <div class="mt-0.5 leading-snug text-ink-3">{w.basis}</div>
+      )}
+    </div>
+  );
+}
+
+function PointTip({ p, vk, n, kind, tz }: { p: SeriesPoint; vk: Variant; n: Norm; kind: WindowKey; tz: string }) {
+  const s = p[vk];
+  const v = levelValue(s, n);
+  const head =
+    kind === "5h"
+      ? `${fmtDayLabel(p.key)} ${weekday(p.key)}`
+      : `${fmtDayLabel(dayKey(p.windows[0].start, tz))} 起的周窗口`;
+  const shown = p.windows.slice(-5);
+  return (
+    <div class="grid gap-1.5 text-[12px]">
+      <div class="flex items-center justify-between gap-2 font-semibold">
+        {head}
+        {s && <ModeTag mode={s.ghost ? null : s.mode} anomaly={s.ghost ? (p.windows[0].anomaly_type ?? "outlier") : null} />}
+      </div>
+      <div class="flex items-baseline justify-between gap-3">
+        <span class="text-ink-3">{kind === "5h" ? "当天满额中位数" : "推算满额"}</span>
+        <b class="text-[14px] font-semibold">{v != null ? fmtUsd(v) : "—"}</b>
+      </div>
+      {kind === "5h" && s && (
+        <div class="text-ink-3">
+          当天 {p.windows.length} 个窗口，
+          {s.ghost
+            ? "全部为异常窗口，默认不参与统计"
+            : s.standard
+              ? `取 ${s.standard} 个标准样本的中位数`
+              : `没有标准样本，用 ${s.samples} 个近似样本兜底`}
+          {!s.ghost && s.total > s.samples && s.standard > 0 && `（另有 ${s.total - s.samples} 个近似样本）`}
+        </div>
+      )}
+      <div class="grid gap-1">
+        {shown.map((w) => (
+          <WindowLine w={w} n={n} kind={kind} tz={tz} />
+        ))}
+        {p.windows.length > shown.length && <div class="text-ink-4">另有 {p.windows.length - shown.length} 个更早的窗口</div>}
+      </div>
+    </div>
+  );
+}
+
+function Legend() {
+  const sw = (kind: "solid" | "approx" | "anomaly") => (
+    <svg width="12" height="10" aria-hidden="true" class="flex-none">
+      {kind === "solid" && <rect width="12" height="10" rx="2" fill="var(--ink-3)" />}
+      {kind === "approx" && (
+        <>
+          <rect width="12" height="10" rx="2" fill="var(--ink-3)" fill-opacity="0.55" />
+          <path d="M-2,8 L4,-2 M2,12 L10,-2 M8,12 L14,2" stroke="var(--surface)" stroke-width="1.4" stroke-opacity="0.7" />
+        </>
+      )}
+      {kind === "anomaly" && <rect x="0.6" y="0.6" width="10.8" height="8.8" rx="2" fill="var(--ink-3)" fill-opacity="0.15" stroke="var(--ink-3)" stroke-dasharray="2.5 2" />}
+    </svg>
+  );
+  return (
+    <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
+      <span class="inline-flex items-center gap-1">{sw("solid")}标准</span>
+      <span class="inline-flex items-center gap-1">{sw("approx")}近似 / 差分</span>
+      <span class="inline-flex items-center gap-1">{sw("anomaly")}异常（已排除）</span>
+      <span class="inline-flex items-center gap-1">
+        <svg width="14" height="6" aria-hidden="true">
+          <line x1="0" x2="14" y1="3" y2="3" stroke="var(--ink-2)" stroke-width="1.2" stroke-dasharray="4 3" />
+        </svg>
+        此前基准
+      </span>
+    </div>
+  );
+}
+
+function TrendCard({ title, latest, delta, children }: { title: string; latest: ComponentChildren; delta?: ComponentChildren; children: ComponentChildren }) {
+  return (
+    <div class="flex min-w-0 flex-col rounded-xl border border-line bg-surface-2/60 p-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-[12px] text-ink-3">{title}</div>
+          <div class="mt-0.5 text-[17px] font-semibold tracking-tight">{latest}</div>
+        </div>
+        <div class="text-right text-[11.5px]">{delta}</div>
+      </div>
+      <div class="mt-1">{children}</div>
+    </div>
+  );
+}
+
+function WindowSeriesCard({ kind, series, vk, n, color, tz }: { kind: WindowKey; series: Series; vk: Variant; n: Norm; color: string; tz: string }) {
+  const pts = series.points;
+  const t = series.trend[vk];
+  const unit = kind === "5h" ? "个窗口" : "周";
+  const recent = levelValue(t.recent_value, n);
+  const base = levelValue(t.baseline, n);
+  const chartPoints = pts.map((p) => ({
+    key: p.key,
+    label: kind === "5h" ? fmtShortDay(p.key) : fmtShortDay(dayKey(p.windows[0].start, tz)),
+    values: [levelValue(p[vk], n) ?? 0],
+  }));
+  const variantOf = (i: number): BarVariant => {
+    const s = pts[i]?.[vk];
+    if (!s) return undefined;
+    if (s.ghost || (vk === "all" && s.anomalies > 0 && s.anomalies === s.samples)) return "anomaly";
+    return s.mode === "standard" ? undefined : "approx";
+  };
+  return (
+    <TrendCard
+      title={`${kind === "5h" ? "5 小时满额 · 按天" : "每周满额 · 按周"}${NORM_SUFFIX[n]}`}
+      latest={
+        recent != null ? (
+          <>
+            {fmtUsd(recent)}
+            <span class="ml-1.5 text-[11.5px] font-normal text-ink-3">
+              {t.prior === 0 ? `仅 1 ${kind === "5h" ? "个窗口" : "周"}，暂无对比` : `近 ${t.recent} ${unit}中位数`}
+            </span>
+          </>
+        ) : (
+          <span class="text-ink-3">暂无样本</span>
+        )
+      }
+      delta={
+        t.change != null ? (
+          <>
+            <Delta v={t.change} muted={t.low_sample} title={t.low_sample ? "样本较少，仅供参考" : undefined} />
+            <div class="text-ink-4">
+              较此前 {t.prior} {unit}
+            </div>
+          </>
+        ) : undefined
+      }
+    >
+      <BarChart
+        points={chartPoints}
+        series={[{ key: "v", name: "满额", color }]}
+        height={150}
+        highlightKey={pts[pts.length - 1]?.key}
+        axisFormat={fmtUsdAxis}
+        ariaLabel={`${kind === "5h" ? "5 小时满额按天" : "每周满额按周"}走势`}
+        emptyText="暂无满额样本"
+        variant={variantOf}
+        reference={base != null ? { value: base, label: `基准 ${fmtUsd(base)}` } : null}
+        tooltip={(i) => <PointTip p={pts[i]} vk={vk} n={n} kind={kind} tz={tz} />}
+      />
+      <div class="mt-auto flex flex-wrap items-center justify-between gap-x-2 text-[11px] text-ink-3">
+        <span>
+          {series.valued} 个有效窗口 · 标准 {series.standard} · 近似 {series.approx}
+          {series.excluded > 0 && ` · ${vk === "clean" ? "已排除" : "含"} ${series.excluded} 个异常`}
+        </span>
+        {t.low_sample && t.change != null && <span class="text-ink-4">样本较少，仅供参考</span>}
+      </div>
+    </TrendCard>
+  );
+}
+
+function SpendTip({ m, n }: { m: HistoryMonth; n: Norm }) {
+  const rows: [string, ComponentChildren][] = [
+    ["档位", `${planLabel(m.plan)}${m.plan_changes.length ? " · 期内换档" : ""}`],
+    ["等价美金", fmtUsd(m.cost_usd)],
+    ["回本倍数", fmtX(m.roi)],
+  ];
+  if (n === "per20" && m.roi != null) rows.push(["折算 $20 档", fmtUsd(m.roi * 20)]);
+  if (m.current && m.projected_roi != null) rows.push(["预计整月", fmtX(m.projected_roi)]);
   return (
     <div class="grid gap-1.5 text-[12px]">
       <div class="flex items-center justify-between gap-2 font-semibold">
@@ -378,74 +638,48 @@ function MonthTip({ m, gi, n, kind }: { m: HistoryMonth; gi: number; n: Norm; ki
           <span class="text-right font-medium">{v}</span>
         </div>
       ))}
-      {n !== "raw" && kind !== "spend" && m.groups[gi]?.[kind].nerf_warning && (
-        <div class="mt-0.5">
-          <NerfBadge small />
-        </div>
-      )}
     </div>
   );
 }
 
-function MiniTrend({
-  title,
-  months,
-  values,
-  latest,
-  delta,
-  n,
-  kind,
-  gi,
-  color,
-  axisRoi,
-}: {
-  title: string;
-  months: HistoryMonth[];
-  values: (number | null)[];
-  latest: ComponentChildren;
-  delta?: ComponentChildren;
-  n: Norm;
-  kind: WindowKey | "spend";
-  gi: number;
-  color: string;
-  axisRoi?: boolean;
-}) {
-  const series = [
-    { key: "done", name: "已结束", color },
-    { key: "current", name: "进行中", color: `color-mix(in oklab, ${color} 45%, var(--surface))` },
-    { key: "nerf", name: "疑似削减", color: "var(--bad-fill)" },
-  ];
-  const points = months.map((m, i) => {
-    const v = values[i] ?? 0;
-    const nerf = kind !== "spend" && !!m.groups[gi]?.[kind].nerf_warning;
-    return {
-      key: m.start,
-      label: fmtShortDay(m.start),
-      values: nerf ? [0, 0, v] : m.current ? [0, v, 0] : [v, 0, 0],
-    };
-  });
+function SpendCard({ months, n, color }: { months: HistoryMonth[]; n: Norm; color: string }) {
+  const cur = months[months.length - 1];
+  const latest = cur ? spendValue(cur, n) : null;
   return (
-    <div class="min-w-0 rounded-xl border border-line bg-surface-2/60 p-3">
-      <div class="flex items-start justify-between gap-2">
-        <div class="min-w-0">
-          <div class="text-[12px] text-ink-3">{title}</div>
-          <div class="mt-0.5 text-[17px] font-semibold tracking-tight">{latest}</div>
-        </div>
-        <div class="text-right text-[11.5px]">{delta}</div>
-      </div>
-      <div class="mt-1">
-        <BarChart
-          points={points}
-          series={series}
-          height={150}
-          highlightKey={months.find((m) => m.current)?.start}
-          axisFormat={axisRoi ? (v) => `${v}x` : fmtUsdAxis}
-          ariaLabel={`${title}按订阅月走势`}
-          emptyText="暂无满额样本"
-          tooltip={(i) => <MonthTip m={months[i]} gi={gi} n={n} kind={kind} />}
-        />
-      </div>
-    </div>
+    <TrendCard
+      title={n === "raw" ? "月等效消耗 · 按订阅月" : n === "per1" ? "月等效消耗 · 回本倍数" : "月等效消耗 · 折 $20"}
+      latest={
+        cur ? (
+          <>
+            {fmtValue(latest, n, "spend")}
+            <span class="ml-1.5 text-[11.5px] font-normal text-ink-3">本期{cur.roi != null && n === "raw" ? ` · 回本 ${fmtX(cur.roi)}` : ""}</span>
+          </>
+        ) : (
+          "—"
+        )
+      }
+      delta={
+        cur?.current && cur.projected_roi != null && n !== "raw" ? (
+          <>
+            <div class="font-semibold text-ink-2">{n === "per1" ? fmtX(cur.projected_roi) : fmtUsd(cur.projected_roi * 20)}</div>
+            <div class="text-ink-4">预计整月</div>
+          </>
+        ) : undefined
+      }
+    >
+      <BarChart
+        points={months.map((m) => ({ key: m.start, label: fmtShortDay(m.start), values: [spendValue(m, n) ?? 0] }))}
+        series={[{ key: "v", name: "消耗", color }]}
+        height={150}
+        highlightKey={months.find((m) => m.current)?.start}
+        axisFormat={n === "per1" ? (v) => `${v}x` : fmtUsdAxis}
+        ariaLabel="月等效消耗按订阅月走势"
+        emptyText="暂无用量"
+        variant={(i) => (months[i]?.current ? "approx" : undefined)}
+        tooltip={(i) => <SpendTip m={months[i]} n={n} />}
+      />
+      <div class="mt-auto text-[11px] text-ink-3">浅色斜纹为进行中的订阅月</div>
+    </TrendCard>
   );
 }
 
@@ -463,15 +697,27 @@ function PlanCell({ m }: { m: HistoryMonth }) {
   );
 }
 
-function WindowCell({ s, n, min }: { s: WindowStats | undefined; n: Norm; min: number }) {
+function WindowCell({ m, vk, n, min }: { m: MonthWindowStats | undefined; vk: Variant; n: Norm; min: number }) {
+  const s = monthStats(m, vk);
   const v = windowValue(s, n);
-  if (!s || v == null) return <span class="text-ink-4">{s && s.samples ? "—" : "无样本"}</span>;
+  const excluded = vk === "clean" && m ? m.excluded : 0;
+  if (!s || v == null)
+    return (
+      <div class="leading-tight text-ink-4">
+        无样本
+        {excluded > 0 && <div class="text-[11.5px]">排除 {excluded} 个异常</div>}
+      </div>
+    );
   const thin = s.normalized_samples < min;
+  const detail = [`${s.samples} 样本`];
+  if (s.approx) detail.push(`${s.approx} 近似`);
+  if (excluded) detail.push(`排除 ${excluded}`);
   return (
     <div class="leading-tight">
       <div class={`font-semibold ${thin ? "text-ink-3" : ""}`}>{fmtUsd(v)}</div>
       <div class="text-[11.5px] text-ink-3" title={thin ? `样本少于 ${min} 个，不参与削减判定` : undefined}>
-        {s.samples} 样本{thin ? " · 偏少" : ""}
+        {detail.join(" · ")}
+        {thin ? " · 偏少" : ""}
       </div>
     </div>
   );
@@ -482,19 +728,21 @@ function MomCell({
   months,
   m,
   gi,
+  vk,
   start = false,
 }: {
   view: SubscriptionView;
   months: HistoryMonth[];
   m: HistoryMonth;
   gi: number;
+  vk: Variant;
   start?: boolean;
 }) {
   return (
     <div class={`grid gap-0.5 text-[12px] ${start ? "justify-start" : "justify-end"}`}>
       {WINDOWS.map(({ key, short }) => {
-        const s = m.groups[gi]?.[key];
-        const ok = sufficient(view, months, gi, key, m);
+        const s = monthStats(m.groups[gi]?.[key], vk);
+        const ok = sufficient(view, months, gi, key, m, vk);
         return (
           <div class={`flex items-center gap-1.5 ${start ? "" : "justify-end"}`}>
             <span class="text-ink-4">{short}</span>
@@ -510,13 +758,18 @@ function MomCell({
   );
 }
 
-/** 最近一次疑似削减（任一额度池、任一窗口） */
-function latestNerf(months: HistoryMonth[]) {
+/** 最近一次按订阅月的疑似削减（任一额度池、任一窗口） */
+function latestNerf(months: HistoryMonth[], vk: Variant) {
   for (const m of months)
     for (const g of m.groups)
-      for (const w of WINDOWS) if (g[w.key].nerf_warning) return { m, pool: g.name, w, s: g[w.key] };
+      for (const w of WINDOWS) {
+        const s = monthStats(g[w.key], vk);
+        if (s?.nerf_warning) return { m, pool: g.name, w, s };
+      }
   return null;
 }
+
+const monthNerf = (m: HistoryMonth, vk: Variant) => (vk === "clean" ? m.nerf_warning : m.nerf_warning_all);
 
 export function SubscriptionHistory({ tool, view }: { tool: Tool; view: SubscriptionView | undefined }) {
   const [pool, setPool] = useState(0);
@@ -534,32 +787,38 @@ export function SubscriptionHistory({ tool, view }: { tool: Tool; view: Subscrip
     );
   }
   const meta = TOOL_META[tool];
+  const tz = timezone.value;
   const months = view.months; // 倒序
   const asc = [...months].reverse();
   const paid = months.some((m) => m.fee_usd > 0);
   const n: Norm = paid ? norm.value : "raw";
+  const vk: Variant = excludeAnomalies.value ? "clean" : "all";
   const groups = months[0]?.groups ?? [];
   const hasQuota = groups.length > 0;
   const gi = Math.min(pool, Math.max(0, groups.length - 1));
-  const cur = months[0];
+  const series = view.granular[gi];
+  const threshold = fmtPct(Math.abs(view.nerf_threshold), 0);
 
-  const alert = latestNerf(months);
-
-  const latestWindow = (w: WindowKey) => months.find((m) => windowValue(m.groups[gi]?.[w], n) != null);
-  const spendLatest = cur ? spendValue(cur, n) : null;
+  const trendAlerts = hasQuota && series
+    ? WINDOWS.filter((w) => series[w.key].trend[vk].nerf_warning).map((w) => ({ w, t: series[w.key].trend[vk] }))
+    : [];
+  const monthAlert = latestNerf(months, vk);
+  const unitOf = (k: WindowKey) => (k === "5h" ? "个窗口" : "周");
+  const normLabel = n === "raw" ? "原始美金" : n === "per1" ? "每 $1 月费" : "折 $20";
 
   return (
     <div class="card p-4 sm:p-5">
       <CardHeader
         icon={<ChartNoAxesCombined size={15} />}
         title="历史周期防削减对比"
-        subtitle={`按每月 ${view.day} 日回溯 · 账号级 · ${months.length} 个订阅月`}
+        subtitle={`5h 按天 · 周额度按周 · 消耗按订阅月（每月 ${view.day} 日）· 账号级`}
         actions={
           <>
             {hasQuota && groups.length > 1 && (
               <Seg label="额度池" value={String(gi)} onChange={(v) => setPool(Number(v))} options={groups.map((g, i) => ({ value: String(i), label: poolLabel(g.name) }))} />
             )}
             {paid && <Seg<Norm> label="对比口径" value={n} onChange={setNorm} options={NORM_OPTIONS} />}
+            {hasQuota && <ExcludeSwitch />}
           </>
         }
       />
@@ -570,92 +829,58 @@ export function SubscriptionHistory({ tool, view }: { tool: Tool; view: Subscrip
         </p>
       )}
 
-      {alert ? (
+      {trendAlerts.length > 0 || monthAlert ? (
         <div class="mt-3 flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-[12.5px] tone-bad">
           <ShieldAlert size={16} class="mt-px flex-none" />
-          <div>
-            <b class="font-semibold">疑似削减：</b>
-            {periodLabel(alert.m)} 期{alert.pool ? ` ${poolLabel(alert.pool)} 池` : ""} {alert.w.label}按每 $1 月费计较{" "}
-            {alert.s.mom_base ? `${fmtShortDay(alert.s.mom_base)} 期` : "对比月"}下降 <b class="font-semibold">{fmtPct(Math.abs(alert.s.mom ?? 0))}</b>
-            （{alert.s.normalized_samples} 个样本）。超过 {fmtPct(Math.abs(view.nerf_threshold), 0)} 的降幅已排除换档影响，建议对照官方公告确认。
+          <div class="grid gap-1">
+            {trendAlerts.map(({ w, t }) => (
+              <div>
+                <b class="font-semibold">疑似削减：</b>
+                {series?.name ? `${poolLabel(series.name)} 池 ` : ""}最近 {t.recent} {unitOf(w.key)}的{w.label}中位数（{normLabel}）
+                {fmtUsd(levelValue(t.recent_value, n))}，较此前 {t.prior} {unitOf(w.key)}的 {fmtUsd(levelValue(t.baseline, n))} 下降{" "}
+                <b class="font-semibold">{fmtPct(Math.abs(t.change ?? 0))}</b>
+                {t.low_sample ? "（样本较少，仅供参考）" : "。"}
+              </div>
+            ))}
+            {monthAlert && (
+              <div>
+                <b class="font-semibold">{trendAlerts.length ? "按订阅月：" : "疑似削减："}</b>
+                {periodLabel(monthAlert.m)} 期{monthAlert.pool ? ` ${poolLabel(monthAlert.pool)} 池` : ""} {monthAlert.w.label}按每 $1 月费计较{" "}
+                {monthAlert.s.mom_base ? `${fmtShortDay(monthAlert.s.mom_base)} 期` : "对比月"}下降{" "}
+                <b class="font-semibold">{fmtPct(Math.abs(monthAlert.s.mom ?? 0))}</b>（{monthAlert.s.normalized_samples} 个样本）。
+              </div>
+            )}
+            <div class="text-[11.5px] opacity-85">降幅超过 {threshold} 即提示；归一化已排除换档影响，建议对照官方公告确认。</div>
           </div>
         </div>
       ) : (
         hasQuota &&
-        paid && (
-          <div class="mt-3 flex items-center gap-2 text-[12px] text-ink-3">
+        paid &&
+        series && (
+          <div class="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-ink-3">
             <ShieldCheck size={14} class="text-good" />
-            归一化后的满额没有超过 {fmtPct(Math.abs(view.nerf_threshold), 0)} 的环比降幅（5h 至少 {view.min_samples["5h"]} 个、周至少 {view.min_samples["7d"]} 个样本才参与判定）。
+            近期满额没有超过 {threshold} 的降幅：
+            {WINDOWS.map((w) => {
+              const t = series[w.key].trend[vk];
+              return (
+                <span class="inline-flex items-center gap-1">
+                  {w.short}
+                  {t.change != null ? <Delta v={t.change} muted={t.low_sample} /> : <span class="text-ink-4">样本不足</span>}
+                </span>
+              );
+            })}
+            {WINDOWS.some((w) => series[w.key].trend[vk].low_sample && series[w.key].trend[vk].change != null) && (
+              <span class="text-ink-4">（灰色为样本较少，仅供参考）</span>
+            )}
           </div>
         )
       )}
 
-      <div class={`mt-4 grid gap-3 ${hasQuota ? "md:grid-cols-3" : ""}`}>
-        {hasQuota &&
-          WINDOWS.map((w) => {
-            const lm = latestWindow(w.key);
-            const s = lm?.groups[gi]?.[w.key];
-            return (
-              <MiniTrend
-                title={`${w.label}${n === "raw" ? " · 中位数" : n === "per1" ? " · 每 $1" : " · 折 $20"}`}
-                months={asc}
-                values={asc.map((m) => windowValue(m.groups[gi]?.[w.key], n))}
-                latest={
-                  lm ? (
-                    <>
-                      {fmtUsd(windowValue(s, n))}
-                      <span class="ml-1.5 text-[11.5px] font-normal text-ink-3">
-                        {fmtShortDay(lm.start)} 期 · {s?.samples} 样本
-                      </span>
-                    </>
-                  ) : (
-                    <span class="text-ink-3">暂无样本</span>
-                  )
-                }
-                delta={
-                  lm && s?.mom != null ? (
-                    <>
-                      <Delta v={s.mom} muted={!sufficient(view, months, gi, w.key, lm)} />
-                      <div class="text-ink-4">环比</div>
-                    </>
-                  ) : undefined
-                }
-                n={n}
-                kind={w.key}
-                gi={gi}
-                color={meta.color}
-              />
-            );
-          })}
-        <MiniTrend
-          title={n === "raw" ? "月等效消耗" : n === "per1" ? "月等效消耗 · 回本倍数" : "月等效消耗 · 折 $20"}
-          months={asc}
-          values={asc.map((m) => spendValue(m, n))}
-          latest={
-            cur ? (
-              <>
-                {fmtValue(spendLatest, n, "spend")}
-                <span class="ml-1.5 text-[11.5px] font-normal text-ink-3">本期</span>
-              </>
-            ) : (
-              "—"
-            )
-          }
-          delta={
-            cur?.current && cur.projected_roi != null && n !== "raw" ? (
-              <>
-                <div class="font-semibold text-ink-2">{n === "per1" ? fmtX(cur.projected_roi) : fmtUsd(cur.projected_roi * 20)}</div>
-                <div class="text-ink-4">预计整月</div>
-              </>
-            ) : undefined
-          }
-          n={n}
-          kind="spend"
-          gi={gi}
-          color={meta.color}
-          axisRoi={n === "per1"}
-        />
+      <div class={`mt-4 grid gap-3 ${hasQuota ? "lg:grid-cols-3" : ""}`}>
+        {hasQuota && series && WINDOWS.map((w) => <WindowSeriesCard kind={w.key} series={series[w.key]} vk={vk} n={n} color={meta.color} tz={tz} />)}
+        <SpendCard months={asc} n={n} color={meta.color} />
       </div>
+      {hasQuota && <Legend />}
 
       {/* 历史对比表 */}
       <div class="mt-4 hidden overflow-x-auto rounded-xl border border-line md:block">
@@ -677,12 +902,12 @@ export function SubscriptionHistory({ tool, view }: { tool: Tool; view: Subscrip
           </thead>
           <tbody>
             {months.map((m) => (
-              <tr class={m.nerf_warning ? "bg-[color-mix(in_oklab,var(--bad-fill)_6%,transparent)]" : ""}>
+              <tr class={monthNerf(m, vk) ? "bg-[color-mix(in_oklab,var(--bad-fill)_6%,transparent)]" : ""}>
                 <td>
                   <div class="flex flex-wrap items-center gap-1.5 font-medium">
                     {periodLabel(m)}
                     {m.current && <span class="chip !h-5 !px-1.5 !text-[11px]">进行中 · {fmtPct(m.elapsed_ratio, 0)}</span>}
-                    {m.nerf_warning && <NerfBadge small />}
+                    {monthNerf(m, vk) && <NerfBadge small />}
                   </div>
                   <div class="text-[11.5px] text-ink-3">
                     <Tokens value={m.tokens} /> · {fmtInt(m.events)} 轮
@@ -702,13 +927,13 @@ export function SubscriptionHistory({ tool, view }: { tool: Tool; view: Subscrip
                 {hasQuota && (
                   <>
                     <td>
-                      <WindowCell s={m.groups[gi]?.["5h"]} n={n} min={view.min_samples["5h"]} />
+                      <WindowCell m={m.groups[gi]?.["5h"]} vk={vk} n={n} min={view.min_samples["5h"]} />
                     </td>
                     <td>
-                      <WindowCell s={m.groups[gi]?.["7d"]} n={n} min={view.min_samples["7d"]} />
+                      <WindowCell m={m.groups[gi]?.["7d"]} vk={vk} n={n} min={view.min_samples["7d"]} />
                     </td>
                     <td>
-                      <MomCell view={view} months={months} m={m} gi={gi} />
+                      <MomCell view={view} months={months} m={m} gi={gi} vk={vk} />
                     </td>
                   </>
                 )}
@@ -721,12 +946,12 @@ export function SubscriptionHistory({ tool, view }: { tool: Tool; view: Subscrip
       {/* 移动端：卡片 */}
       <div class="mt-4 grid gap-2.5 md:hidden">
         {months.map((m) => (
-          <div class={`rounded-xl border p-3 ${m.nerf_warning ? "border-[color-mix(in_oklab,var(--bad-fill)_35%,transparent)]" : "border-line"}`}>
+          <div class={`rounded-xl border p-3 ${monthNerf(m, vk) ? "border-[color-mix(in_oklab,var(--bad-fill)_35%,transparent)]" : "border-line"}`}>
             <div class="flex flex-wrap items-center justify-between gap-1.5">
               <div class="flex flex-wrap items-center gap-1.5 text-[13px] font-semibold">
                 {periodLabel(m)}
                 {m.current && <span class="chip !h-5 !px-1.5 !text-[11px]">进行中</span>}
-                {m.nerf_warning && <NerfBadge small />}
+                {monthNerf(m, vk) && <NerfBadge small />}
               </div>
               <span class="text-[12px] text-ink-3">{planLabel(m.plan)}</span>
             </div>
@@ -745,20 +970,23 @@ export function SubscriptionHistory({ tool, view }: { tool: Tool; view: Subscrip
               </div>
               {hasQuota &&
                 WINDOWS.map((w) => {
-                  const s = m.groups[gi]?.[w.key];
+                  const g = m.groups[gi]?.[w.key];
+                  const s = monthStats(g, vk);
                   const v = windowValue(s, n);
                   return (
                     <div>
                       <div class="text-ink-3">{w.label}</div>
                       <div class="font-semibold">{v != null ? fmtUsd(v) : "—"}</div>
-                      <div class="text-[11px] text-ink-3">{s?.samples ?? 0} 样本</div>
+                      <div class="text-[11px] text-ink-3">
+                        {s?.samples ?? 0} 样本{vk === "clean" && g?.excluded ? ` · 排除 ${g.excluded}` : ""}
+                      </div>
                     </div>
                   );
                 })}
               {hasQuota && (
                 <div>
                   <div class="text-ink-3">环比</div>
-                  <MomCell view={view} months={months} m={m} gi={gi} start />
+                  <MomCell view={view} months={months} m={m} gi={gi} vk={vk} start />
                 </div>
               )}
             </div>
@@ -768,7 +996,7 @@ export function SubscriptionHistory({ tool, view }: { tool: Tool; view: Subscrip
 
       <p class="m-0 mt-3 text-[11.5px] leading-relaxed text-ink-3">
         {hasQuota
-          ? `满额 = 窗口已用美金 ÷ 已用比例，取中位数，只统计使用率 ≥ 5%、无待定价记录且未被订阅月边界截断的窗口。每 $1 月费 = 满额 ÷ 窗口当天的档位月费，折算 $20 = 每 $1 × 20，月等效消耗在这两种口径下即回本倍数。环比对比最近一个样本充足的更早订阅月，降幅超过 ${fmtPct(Math.abs(view.nerf_threshold), 0)} 且两月样本都达标时标记「疑似削减」。`
+          ? `满额 = 窗口已用美金 ÷ 已用比例。使用率 ≥ ${view.rules.standard_pct}% 且全部已定价为标准样本；${view.rules.approx_pct["5h"]}%（周 ${view.rules.approx_pct["7d"]}%）以上或已定价 Token ≥ ${fmtPct(view.rules.priced_ratio, 0)} 为近似样本；窗口残缺或中途重置时取使用率增量 ≥ ${view.rules.delta_pct}% 的连续快照差分推算。使用率回落 ≥ ${view.rules.reset_drop} 个百分点或提前出现新窗口视为官方中途重置；偏离历史中位数 ${view.rules.outlier_band[0]}–${view.rules.outlier_band[1]} 倍之外为离群窗口，开关开启时二者都不参与基准与环比。5h 取最近 ${view.rules.recent["5h"][0]}–${view.rules.recent["5h"][1]} 个窗口、周取最近 ${view.rules.recent["7d"][0]}–${view.rules.recent["7d"][1]} 周的中位数对比此前历史，降幅超过 ${threshold} 提示疑似削减。每 $1 月费 = 满额 ÷ 窗口当天的档位月费，折算 $20 = 每 $1 × 20。`
           : "订阅月按当前刷新日回溯，只列出有用量的月份。"}
         {months.some((m) => m.plan_assumed) && " 带 * 的月份早于首条档位记录，沿用最早档位。"}
       </p>
@@ -802,23 +1030,37 @@ function Best() {
   return <span class="chip tone-good !h-5 !px-1.5 !text-[11px]">最高</span>;
 }
 
-function DensityRow({ label, w, best }: { label: string; w: CompareWindow | null | undefined; best: boolean }) {
+/** 横评的满额密度：优先用最近若干窗口的中位数（细粒度趋势），没有时退回最近订阅月 */
+function density(w: CompareWindow | null | undefined): number | null {
+  if (!w) return null;
+  return w.trend?.recent_value.per_20 ?? w.per_20;
+}
+
+function DensityRow({ label, w, best, unit }: { label: string; w: CompareWindow | null | undefined; best: boolean; unit: string }) {
+  const v = density(w);
+  const t = w?.trend;
+  const fromTrend = t?.recent_value.per_20 != null;
   return (
     <div class="flex items-center justify-between gap-2 py-1.5">
       <span class="text-[12px] text-ink-3">{label}</span>
       <span class="flex items-center gap-1.5 text-right">
         {best && <Best />}
-        {w && w.per_20 != null ? (
+        {w && v != null ? (
           <span>
-            <b class="text-[14px] font-semibold">{fmtUsd(w.per_20)}</b>
+            <b class="text-[14px] font-semibold">{fmtUsd(v)}</b>
             <span class="ml-1 text-[11px] text-ink-3">
-              {w.samples} 样本{w.current ? "" : ` · ${fmtShortDay(w.period_start)} 期`}
+              {fromTrend ? `近 ${t!.recent} ${unit}` : `${w.samples} 样本${w.current ? "" : ` · ${fmtShortDay(w.period_start)} 期`}`}
             </span>
+            {fromTrend && t!.change != null && (
+              <span class="ml-1 text-[11px]">
+                <Delta v={t!.change} muted={t!.low_sample} title={`较此前 ${t!.prior} ${unit}${t!.low_sample ? "（样本较少，仅供参考）" : ""}`} />
+              </span>
+            )}
           </span>
         ) : (
           <span class="text-[12px] text-ink-4">暂无样本</span>
         )}
-        {w?.nerf_warning && <ShieldAlert size={13} class="text-bad" aria-label="疑似削减" />}
+        {(w?.nerf_warning || t?.nerf_warning) && <ShieldAlert size={13} class="text-bad" aria-label="疑似削减" />}
       </span>
     </div>
   );
@@ -828,8 +1070,8 @@ export function ValueCompare() {
   const q = useApis<SubscriptionView>(QUOTA_TOOLS.map(subKey), { refreshMs: 120_000 });
   const rows = q.data.map((v) => v?.compare);
   const bestRoi = bestBy(rows, (r) => r.roi);
-  const best5 = bestBy(rows, (r) => primaryGroup(r)?.["5h"]?.per_20);
-  const best7 = bestBy(rows, (r) => primaryGroup(r)?.["7d"]?.per_20);
+  const best5 = bestBy(rows, (r) => density(primaryGroup(r)?.["5h"]));
+  const best7 = bestBy(rows, (r) => density(primaryGroup(r)?.["7d"]));
   return (
     <>
       <SectionTitle
@@ -891,13 +1133,13 @@ export function ValueCompare() {
               </div>
               <div class="mt-3 border-t border-line pt-1.5">
                 {g?.name && <div class="pt-1 text-[11.5px] font-medium text-ink-2">{poolLabel(g.name)} 池</div>}
-                <DensityRow label="5h 满额 · 折 $20" w={g?.["5h"]} best={t === best5} />
-                <DensityRow label="周满额 · 折 $20" w={g?.["7d"]} best={t === best7} />
+                <DensityRow label="5h 满额 · 折 $20" w={g?.["5h"]} best={t === best5} unit="窗" />
+                <DensityRow label="周满额 · 折 $20" w={g?.["7d"]} best={t === best7} unit="周" />
                 {other && (
                   <div class="mt-1 border-t border-dashed border-line pt-1">
                     <div class="pt-1 text-[11.5px] font-medium text-ink-2">{poolLabel(other.name)} 池</div>
-                    <DensityRow label="5h 满额 · 折 $20" w={other["5h"]} best={false} />
-                    <DensityRow label="周满额 · 折 $20" w={other["7d"]} best={false} />
+                    <DensityRow label="5h 满额 · 折 $20" w={other["5h"]} best={false} unit="窗" />
+                    <DensityRow label="周满额 · 折 $20" w={other["7d"]} best={false} unit="周" />
                   </div>
                 )}
               </div>

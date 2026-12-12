@@ -257,8 +257,12 @@ def test_history_normalizes_across_tiers_and_flags_nerf(client):
     # 原始满额翻了 4 倍，但每 $1 月费的额度下降 20%：触发疑似削减
     assert m5["mom"] == pytest.approx(-0.2) and m5["mom_base"] == "2026-04-01"
     assert m5["nerf_warning"] and may["nerf_warning"] and not april["nerf_warning"]
-    # 4 月只能对比样本不足的 2 月（满额 $2）：给出环比但不判定
-    assert a5["mom"] == pytest.approx(4) and a5["mom_base"] == "2026-02-01"
+    # 2 月的满额 $2（每 $1 仅 0.1）低于历史中位数 0.4 的 0.35 倍，被标为离群窗口：
+    # 默认不参与环比，4 月没有可比月份；「包含异常」口径仍可看到对比 2 月的 +400%
+    assert feb["groups"][0]["5h"]["excluded"] == 1
+    assert a5["mom"] is None and a5["mom_base"] is None
+    assert a5["all"]["mom"] == pytest.approx(4)
+    assert a5["all"]["mom_base"] == "2026-02-01"
     assert feb["groups"][0]["5h"]["mom"] is None
     assert april["groups"][0]["7d"]["samples"] == 0
 

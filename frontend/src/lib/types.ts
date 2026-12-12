@@ -210,24 +210,130 @@ export interface Plan {
 export type WindowKey = "5h" | "7d";
 
 export interface WindowStats {
-  windows: number;
   samples: number;
   normalized_samples: number;
   median: number | null;
   mean: number | null;
   per_dollar: number | null;
   per_20: number | null;
+  /** 标准样本 / 近似样本（含差分推算）数 */
+  standard: number;
+  approx: number;
   mom: number | null;
   mom_base: string | null;
   nerf_warning: boolean;
+}
+
+/** 订阅月内的窗口统计：默认剔除异常窗口，all 为包含异常的对照 */
+export interface MonthWindowStats extends WindowStats {
+  windows: number;
+  excluded: number;
+  anomalies: number;
+  all: WindowStats;
+}
+
+export type EstimationMode = "standard" | "approx" | "delta_approx";
+export type AnomalyType = "mid_window_reset" | "outlier";
+
+export interface HistoryWindow {
+  start: string;
+  /** 实际结束时刻（中途重置时早于 reset） */
+  end: string;
+  reset: string;
+  current: boolean;
+  day: string;
+  used_percent: number | null;
+  snapshots: number;
+  fee_usd: number;
+  cost_usd: number | null;
+  events: number;
+  unpriced: number;
+  value: number | null;
+  per_dollar: number | null;
+  per_20: number | null;
+  estimation_mode: EstimationMode | null;
+  basis: string | null;
+  delta: { from: string; to: string; pct: number } | null;
+  anomaly_type: AnomalyType | null;
+  anomaly_reason: string | null;
+  excluded: boolean;
+}
+
+export interface PointStats {
+  value: number;
+  per_dollar: number | null;
+  per_20: number | null;
+  mode: EstimationMode;
+  samples: number;
+  total: number;
+  standard: number;
+  anomalies: number;
+  /** 默认视图里这一点只有被剔除的异常窗口，仅作展示 */
+  ghost?: boolean;
+}
+
+export interface SeriesPoint {
+  /** 5h：YYYY-MM-DD；7d：窗口开始时刻 */
+  key: string;
+  windows: HistoryWindow[];
+  clean: PointStats | null;
+  all: PointStats | null;
+}
+
+export interface Level {
+  value: number | null;
+  per_dollar: number | null;
+  per_20: number | null;
+}
+
+export interface Trend {
+  recent: number;
+  prior: number;
+  since: string | null;
+  recent_value: Level;
+  baseline: Level;
+  change: number | null;
+  nerf_warning: boolean;
+  low_sample: boolean;
+}
+
+export interface Series {
+  points: SeriesPoint[];
+  trend: { clean: Trend; all: Trend };
+  windows: number;
+  valued: number;
+  standard: number;
+  approx: number;
+  resets: number;
+  outliers: number;
+  excluded: number;
+}
+
+export interface GranularGroup {
+  name: string;
+  "5h": Series;
+  "7d": Series;
+}
+
+export interface WindowRules {
+  standard_pct: number;
+  approx_pct: Record<WindowKey, number>;
+  priced_ratio: number;
+  delta_pct: number;
+  reset_drop: number;
+  outlier_band: [number, number];
+  outlier_min: number;
+  recent: Record<WindowKey, [number, number]>;
+  low_sample: number;
+  nerf_threshold: number;
 }
 
 export interface HistoryGroup {
   name: string;
   cost_usd: number;
   unpriced: number;
-  "5h": WindowStats;
-  "7d": WindowStats;
+  "5h": MonthWindowStats;
+  "7d": MonthWindowStats;
 }
 
 export interface HistoryMonth {
@@ -249,6 +355,7 @@ export interface HistoryMonth {
   projected_roi: number | null;
   groups: HistoryGroup[];
   nerf_warning: boolean;
+  nerf_warning_all: boolean;
 }
 
 export interface CompareWindow {
@@ -261,6 +368,7 @@ export interface CompareWindow {
   nerf_warning: boolean;
   period_start: string;
   current: boolean;
+  trend: Trend;
 }
 
 export interface CompareRow {
@@ -286,7 +394,10 @@ export interface SubscriptionView {
   baseline_fee: number;
   nerf_threshold: number;
   min_samples: Record<WindowKey, number>;
+  rules: WindowRules;
   /** 订阅月倒序，第一项为当前订阅月 */
   months: HistoryMonth[];
+  /** 细粒度序列：5h 按天、周按每个 7d 窗口 */
+  granular: GranularGroup[];
   compare: CompareRow;
 }

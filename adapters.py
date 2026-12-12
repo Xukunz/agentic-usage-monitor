@@ -45,6 +45,34 @@ def snapshot(tool, t, a, b):
     return q if len(q) > 2 else None
 
 
+def keep_trail(c, q):
+    """记录额度变化轨迹：只在使用率或重置时刻（10 分钟粒度）变化时追加一条。
+
+    空闲时 Codex 会报告「0%、重置于现在 + 窗口长度」并不断漂移，这类 0% 的窗口不进轨迹；
+    最新一条快照另由 c["quota"] 原样上报，实时额度不受影响。
+    """
+    entry = {"tool": q["tool"], "recorded_at": q["recorded_at"]}
+    for label in ("5h", "7d"):
+        if q.get(f"window_{label}_used_pct"):
+            for k in (f"window_{label}_used_pct", f"window_{label}_resets_at"):
+                entry[k] = q[k]
+    if len(entry) == 2:
+        return
+
+    def key(x):
+        return tuple(
+            (
+                x.get(f"window_{label}_used_pct"),
+                x.get(f"window_{label}_resets_at", "")[:15],
+            )
+            for label in ("5h", "7d")
+        )
+
+    trail = c.setdefault("quota_trail", [])
+    if not trail or key(trail[-1]) != key(entry):
+        trail.append(entry)
+
+
 class Adapter:
     def files(self):
         for root, pattern in self.sources():
@@ -124,6 +152,7 @@ class Codex(Adapter):
             q = snapshot(self.tool, t, lim.get("primary"), lim.get("secondary"))
             if q:
                 c["quota"] = q
+                keep_trail(c, q)
         info = p.get("info") or {}
         total = info.get("total_token_usage")
         last = info.get("last_token_usage")

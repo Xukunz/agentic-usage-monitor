@@ -200,7 +200,11 @@ def scan():
                         count += len(pending)
                         post(list(pending.values()), [], count)
                         pending.clear()
-                if q := c.pop("quota", None):
+                trail = c.pop("quota_trail", [])
+                quotas.extend(trail)
+                if (q := c.pop("quota", None)) and q["recorded_at"] != (
+                    trail[-1]["recorded_at"] if trail else None
+                ):
                     quotas.append(q)
                 updates[str(path)] = c
             except SyncError:
@@ -233,6 +237,30 @@ def scan():
     )
 
 
+def backfill_quotas():
+    """一次性回填：从头读取本机 Codex 日志里的全部额度变化，只上报快照，不改动断点。
+
+    旧版采集端每次扫描只上报最新一条快照，历史窗口因此很稀疏；回填后防削减对比才有足够样本。
+    快照 ID 由工具、机器、时间与额度池组成，重复回填是幂等的。
+    """
+    quotas = []
+    for a in ADAPTERS:
+        if a.tool != "codex":
+            continue
+        for path in a.files():
+            c = {"byte_offset": 0}
+            try:
+                for _ in a.scan(path, c):
+                    pass
+            except (OSError, ValueError) as ex:
+                print(a.tool, "backfill", type(ex).__name__, flush=True)
+                continue
+            quotas.extend(c.get("quota_trail", []))
+    if quotas:
+        post([], quotas, 0)
+    print("backfilled", len(quotas), "snapshots", flush=True)
+
+
 if __name__ == "__main__":
     if os.name == "nt" and not sys.stdout:
         STATE.parent.mkdir(exist_ok=True, parents=True)
@@ -242,7 +270,18 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
+    parser.add_argument(
+        "--backfill-quotas",
+        action="store_true",
+        help="从头读取本机 Codex 日志，回填历史额度快照后退出",
+    )
     args = parser.parse_args()
+    if args.backfill_quotas:
+        try:
+            backfill_quotas()
+        except SyncError as ex:
+            raise SystemExit(f"backfill failed {ex}") from ex
+        raise SystemExit(0)
     interval = int(os.getenv("SYNC_SECONDS", "60"))
     retry_delay = 5
     while True:

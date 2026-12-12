@@ -54,6 +54,11 @@ export interface BarPoint {
   values: number[];
 }
 
+/** 单根柱的数据可信度：approx 为近似推算（浅色斜纹），anomaly 为异常 / 已剔除（虚线框、半透明、警示角标） */
+export type BarVariant = "approx" | "anomaly" | undefined;
+
+let patternSeq = 0;
+
 export function BarChart({
   points,
   series,
@@ -63,6 +68,8 @@ export function BarChart({
   highlightKey,
   ariaLabel,
   emptyText = "该时段暂无用量",
+  variant,
+  reference,
 }: {
   points: BarPoint[];
   series: BarSeries[];
@@ -72,14 +79,20 @@ export function BarChart({
   highlightKey?: string;
   ariaLabel: string;
   emptyText?: string;
+  /** 每根柱的可信度样式 */
+  variant?: (index: number) => BarVariant;
+  /** 水平虚线参考线（如历史基准） */
+  reference?: { value: number; label: string } | null;
 }) {
   const [wrap, w] = useWidth<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const tipRef = useRef<HTMLDivElement>(null);
   const [tipH, setTipH] = useState(0);
+  const hatchId = useMemo(() => `bar-hatch-${++patternSeq}`, []);
 
   const totals = points.map((p) => p.values.reduce((a, b) => a + b, 0));
-  const max = Math.max(0, ...totals);
+  const refValue = reference && reference.value > 0 ? reference.value : 0;
+  const max = Math.max(0, ...totals, refValue * 1.08);
   const ticks = niceTicks(max, 4);
   const top = ticks[ticks.length - 1] || 1;
   const padL = Math.max(...ticks.map((t) => axisFormat(t).length)) * 6.4 + 12;
@@ -125,10 +138,10 @@ export function BarChart({
         // 段间 2px 表面间隙：除最底一段外，每段底边上移 2px
         const visible = segs.filter((s) => s.h >= 0.6);
         const shaped = visible.map((s, k) => (k === 0 ? s : { ...s, h: Math.max(1, s.h - 2) }));
-        return { cx, x, segs: shaped };
+        return { cx, x, segs: shaped, kind: variant?.(i) };
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [points, series, w, top, height],
+    [points, series, w, top, height, variant],
   );
 
   const tipW = Math.min(250, Math.max(180, w - 24));
@@ -166,6 +179,13 @@ export function BarChart({
     >
       {w > 0 && (
         <svg class={`chart-svg block ${hover !== null ? "chart-dim" : ""}`} width={w} height={height}>
+          {variant && (
+            <defs>
+              <pattern id={hatchId} width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                <line x1="0" y1="0" x2="0" y2="5" stroke="var(--surface)" stroke-width="1.6" stroke-opacity="0.55" />
+              </pattern>
+            </defs>
+          )}
           {ticks.map((t) => (
             <g>
               <line
@@ -197,20 +217,80 @@ export function BarChart({
               data-active={hover === i ? "" : undefined}
               style={{ animationDelay: `${Math.min(i * 14, 360)}ms` }}
             >
-              {c.segs.map((s, k) =>
-                k === c.segs.length - 1 ? (
-                  <path d={topRounded(c.x, s.y, barW, s.h, 4)} fill={s.color} />
-                ) : (
-                  <rect x={c.x} y={s.y} width={barW} height={s.h} fill={s.color} />
-                ),
+              {c.segs.map((s, k) => {
+                const d =
+                  k === c.segs.length - 1
+                    ? topRounded(c.x, s.y, barW, s.h, 4)
+                    : `M${c.x},${s.y}h${barW}v${s.h}h${-barW}Z`;
+                if (c.kind === "anomaly")
+                  return (
+                    <path
+                      d={d}
+                      fill={s.color}
+                      fill-opacity="0.18"
+                      stroke={s.color}
+                      stroke-opacity="0.85"
+                      stroke-width="1.2"
+                      stroke-dasharray="3 2.5"
+                    />
+                  );
+                if (c.kind === "approx")
+                  return (
+                    <g>
+                      <path d={d} fill={s.color} fill-opacity="0.6" />
+                      <path d={d} fill={`url(#${hatchId})`} />
+                    </g>
+                  );
+                return <path d={d} fill={s.color} />;
+              })}
+              {c.kind === "anomaly" && c.segs.length > 0 && (
+                <g aria-hidden="true">
+                  <path
+                    d={`M${c.cx - 5},${c.segs[c.segs.length - 1].y - 3}l5,-8.5l5,8.5Z`}
+                    fill="var(--warn-fill)"
+                    stroke="var(--surface)"
+                    stroke-width="1"
+                    stroke-linejoin="round"
+                  />
+                  <text
+                    x={c.cx}
+                    y={c.segs[c.segs.length - 1].y - 4.2}
+                    text-anchor="middle"
+                    style={{ fontSize: "7px", fontWeight: 700, fill: "#fff" }}
+                  >
+                    !
+                  </text>
+                </g>
               )}
             </g>
           ))}
+          {refValue > 0 && (
+            <g class="pointer-events-none">
+              <line
+                x1={padL}
+                x2={w - padR}
+                y1={Math.round(y(refValue)) + 0.5}
+                y2={Math.round(y(refValue)) + 0.5}
+                stroke="var(--ink-2)"
+                stroke-opacity="0.75"
+                stroke-width="1.2"
+                stroke-dasharray="5 4"
+              />
+              <text
+                x={w - padR - 2}
+                y={y(refValue) - 4}
+                text-anchor="end"
+                style={{ fill: "var(--ink-2)", fontWeight: 600, paintOrder: "stroke", stroke: "var(--surface)", strokeWidth: 3 }}
+              >
+                {reference?.label}
+              </text>
+            </g>
+          )}
           {points.map((p, i) =>
             // 从最新一期往回等距取标签，保证「今天 / 本周 / 本月」总是可见
             (points.length - 1 - i) % every === 0 ? (
               <text
-                x={cols[i]?.cx}
+                x={Math.min(cols[i]?.cx ?? 0, w - padR - p.label.length * 3.4)}
                 y={height - 9}
                 text-anchor="middle"
                 style={

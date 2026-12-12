@@ -753,7 +753,128 @@ def period_sum(db, tool, start, high, inclusive, pool=""):
     ).fetchone()
 
 
-def history_month(db, tool, book, start, end, now):
+def quota_rows(db, tool, pool, label):
+    return [
+        (datetime.fromisoformat(t), datetime.fromisoformat(r), float(p))
+        for t, r, p in db.execute(
+            f"""select recorded_at, window_{label}_resets_at, window_{label}_used_pct
+            from quota_snapshots where tool=? and quota_group=?
+              and window_{label}_resets_at is not null and window_{label}_used_pct is not null""",
+            (tool, pool),
+        )
+    ]
+
+
+def usage_between(db, tool, pool):
+    """返回 cost(a, b, closed)：a 之后（closed 时含 a）到 b 为止的已定价费用与覆盖率。"""
+    tokens = "input_tokens+output_tokens+cache_read_tokens+cache_write_tokens"
+
+    def cost(a, b, closed):
+        value, unpriced, events, total, priced = db.execute(
+            "select coalesce(sum(cost_usd),0),count(*)-count(cost_usd),count(*),"
+            f"coalesce(sum({tokens}),0),"
+            f"coalesce(sum(case when cost_usd is null then 0 else {tokens} end),0)"
+            f" from usage_events where tool=? and timestamp{'>=' if closed else '>'}? and timestamp<=?"
+            + pool_filter(pool),
+            (tool, iso(a), iso(b)),
+        ).fetchone()
+        ratio = priced / total if total else (0.0 if unpriced else 1.0)
+        return {
+            "cost": value,
+            "unpriced": unpriced,
+            "events": events,
+            "priced_ratio": ratio,
+        }
+
+    return cost
+
+
+def quota_windows(db, tool, pool, label, book, now, since):
+    """全部历史额度窗口（按实际结束时刻升序），已推算满额、归一化并标记异常。"""
+    cost = usage_between(db, tool, pool)
+    found = plans.detect_resets(
+        plans.cluster_windows(quota_rows(db, tool, pool, label), label)
+    )
+    out = []
+    for w in found:
+        if w["start"] > now or not any(p > 0 for _, p in w["points"]):
+            continue
+        w["fee"] = plans.fee_for(book, w["start"].astimezone(TZ).date())
+        plans.estimate(w, label, cost, since, TZ)
+        plans.normalize(w)
+        w["current"] = w["end"] > now
+        w["observed"] = min(w["end"], now)
+        w["day"] = w["observed"].astimezone(TZ).date().isoformat()
+        out.append(w)
+    out.sort(key=lambda w: w["observed"])
+    return plans.mark_outliers(out)
+
+
+def window_json(w):
+    d = w["delta"]
+    return {
+        "start": iso(w["start"]),
+        "end": iso(w["end"]),
+        "reset": iso(w["reset"]),
+        "current": w["current"],
+        "day": w["day"],
+        "used_percent": w["used_percent"],
+        "snapshots": len(w["points"]),
+        "fee_usd": w["fee"],
+        "cost_usd": w["cost_usd"],
+        "events": w["events"],
+        "unpriced": w["unpriced"],
+        "value": w["value"],
+        "per_dollar": w["per_dollar"],
+        "per_20": w["per_20"],
+        "estimation_mode": w["estimation_mode"],
+        "basis": w["basis"],
+        "delta": d and {"from": iso(d["from"]), "to": iso(d["to"]), "pct": d["pct"]},
+        "anomaly_type": w["anomaly_type"],
+        "anomaly_reason": w["anomaly_reason"],
+        "excluded": w["excluded"],
+    }
+
+
+def granular(quota):
+    """细粒度序列：5h 满额按自然日、周满额按每个 7d 窗口，附宽松削减判定。"""
+    groups = []
+    for pool, by_label in quota.items():
+        group = {"name": pool}
+        for label, build in (("5h", plans.daily_points), ("7d", plans.weekly_points)):
+            ws = by_label[label]
+            points = build(ws)[-plans.SERIES_LIMIT[label] :]
+            valued = [w for w in ws if w["value"] is not None]
+            group[label] = {
+                "points": [
+                    {
+                        **p,
+                        "key": p["key"] if label == "5h" else iso(p["key"]),
+                        "windows": [window_json(w) for w in p["windows"]],
+                    }
+                    for p in points
+                ],
+                "trend": {
+                    "clean": plans.trend(ws, label),
+                    "all": plans.trend(ws, label, include_anomalies=True),
+                },
+                "windows": len(ws),
+                "valued": len(valued),
+                "standard": sum(
+                    1 for w in valued if w["estimation_mode"] == "standard"
+                ),
+                "approx": sum(
+                    1 for w in valued if w["estimation_mode"] in plans.APPROX_MODES
+                ),
+                "resets": sum(1 for w in ws if w["anomaly_type"] == "mid_window_reset"),
+                "outliers": sum(1 for w in ws if w["anomaly_type"] == "outlier"),
+                "excluded": sum(1 for w in ws if w["excluded"]),
+            }
+        groups.append(group)
+    return groups
+
+
+def history_month(db, tool, book, start, end, now, quota):
     current = end > now
     high = now if current else end
     first, stop = start.date(), end.date()
@@ -764,20 +885,10 @@ def history_month(db, tool, book, start, end, now):
     for pool in POOLS[tool]:
         _, pool_cost, pool_missing, _ = period_sum(db, tool, start, high, current, pool)
         group = {"name": pool, "cost_usd": pool_cost, "unpriced": pool_missing}
-        for label, hours in (("5h", 5), ("7d", 168)):
-            h = recorded_windows(db, tool, pool, label, hours, start, high)
-            samples = [
-                (
-                    r["estimated"],
-                    plans.fee_for(
-                        book,
-                        datetime.fromisoformat(r["starts_at"]).astimezone(TZ).date(),
-                    ),
-                )
-                for r in h["records"]
-                if r["estimated"] is not None
-            ]
-            group[label] = {"windows": h["count"], **plans.window_stats(samples)}
+        for label in ("5h", "7d"):
+            # 窗口按实际结束时刻归入订阅月，跨月窗口完整保留
+            inside = [w for w in quota[pool][label] if start <= w["observed"] < end]
+            group[label] = plans.month_window_stats(inside)
         groups.append(group)
     elapsed = min(1.0, (high - start) / (end - start))
     roi = cost / fee if fee > 0 else None
@@ -805,17 +916,29 @@ def history_month(db, tool, book, start, end, now):
 
 
 def subscription_history(db, tool, now, book=None):
-    """按当前刷新日回溯全部订阅月（时间升序），只保留有用量或额度快照的月份与当前月。"""
+    """按当前刷新日回溯全部订阅月（时间升序），只保留有用量或额度快照的月份与当前月。
+
+    返回 (months, quota)，quota[额度池][5h|7d] 为全部历史额度窗口。
+    """
     day = billing_day(db, tool)
     book = plan_rows(db, tool) if book is None else book
+    first_event = db.execute(
+        "select min(timestamp) from usage_events where tool=?", (tool,)
+    ).fetchone()[0]
     stamps = [
-        db.execute(
-            "select min(timestamp) from usage_events where tool=?", (tool,)
-        ).fetchone()[0],
+        first_event,
         db.execute(
             "select min(recorded_at) from quota_snapshots where tool=?", (tool,)
         ).fetchone()[0],
     ]
+    since = datetime.fromisoformat(first_event) if first_event else None
+    quota = {
+        pool: {
+            label: quota_windows(db, tool, pool, label, book, now, since)
+            for label in ("5h", "7d")
+        }
+        for pool in POOLS[tool]
+    }
     first = min((datetime.fromisoformat(t) for t in stamps if t), default=now)
     cursor = min(first, now)
     months = []
@@ -832,20 +955,26 @@ def subscription_history(db, tool, now, book=None):
             ).fetchone()
         )
         if has_data or current:
-            months.append(history_month(db, tool, book, start, end, now))
+            months.append(history_month(db, tool, book, start, end, now, quota))
         if current:
             break
         cursor = end
-    return plans.apply_mom(months)
+    plans.apply_mom(months)
+    plans.apply_mom(months, variant="all")
+    return months, quota
 
 
-def compare_row(tool, months, book, now):
-    """横评：当前订阅月的回本倍数，以及最近一个有样本月份的归一化满额。"""
+def compare_row(tool, months, book, now, quota):
+    """横评：当前订阅月的回本倍数、最近一个有样本月份的归一化满额，以及细粒度削减判定。"""
     current = months[-1]
     plan, _ = plans.plan_for(book, now.astimezone(TZ).date())
     groups = []
     for i, group in enumerate(current["groups"]):
         row = {"name": group["name"]}
+        trends = {
+            label: plans.trend(quota[group["name"]][label], label)
+            for label in ("5h", "7d")
+        }
         for label in ("5h", "7d"):
             pick = next(
                 (
@@ -871,6 +1000,7 @@ def compare_row(tool, months, book, now):
                     },
                     "period_start": pick[0]["start"],
                     "current": pick[0]["current"],
+                    "trend": trends[label],
                 }
                 if pick
                 else None
@@ -887,7 +1017,7 @@ def compare_row(tool, months, book, now):
         "projected_roi": current["projected_roi"],
         "elapsed_ratio": current["elapsed_ratio"],
         "nerf_warning": any(
-            g[label] and g[label]["nerf_warning"]
+            g[label] and (g[label]["nerf_warning"] or g[label]["trend"]["nerf_warning"])
             for g in groups
             for label in ("5h", "7d")
         ),
@@ -897,7 +1027,7 @@ def compare_row(tool, months, book, now):
 
 def subscription_view(db, tool, now):
     book = plan_rows(db, tool)
-    months = subscription_history(db, tool, now, book)
+    months, quota = subscription_history(db, tool, now, book)
     plan, _ = plans.plan_for(book, now.astimezone(TZ).date())
     return {
         "tool": tool,
@@ -907,8 +1037,10 @@ def subscription_view(db, tool, now):
         "baseline_fee": plans.BASELINE_FEE,
         "nerf_threshold": plans.NERF_THRESHOLD,
         "min_samples": plans.MIN_SAMPLES,
+        "rules": plans.rules(),
         "months": months[::-1],
-        "compare": compare_row(tool, months, book, now),
+        "granular": granular(quota),
+        "compare": compare_row(tool, months, book, now, quota),
     }
 
 
