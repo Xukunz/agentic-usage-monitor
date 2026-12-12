@@ -1,0 +1,18 @@
+[Unit]
+Description=LLM Monitor hub
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/llm-monitor
+EnvironmentFile=%h/.config/llm-monitor/hub.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/llm-monitor/.venv/bin/python -u hub.py
+ExecStartPost=/usr/bin/curl --silent --fail --noproxy "*" --retry-connrefused --retry 10 --retry-delay 1 --max-time 3 --output /dev/null http://${HOST}:${PORT}/
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

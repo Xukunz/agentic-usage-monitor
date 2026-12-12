@@ -1,0 +1,17 @@
+[Unit]
+Description=LLM Monitor collector
+After=network-online.target llm-hub.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/llm-monitor
+EnvironmentFile=%h/.config/llm-monitor/collector.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/llm-monitor/.venv/bin/python -u collector.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

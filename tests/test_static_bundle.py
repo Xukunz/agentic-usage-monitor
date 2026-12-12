@@ -1,0 +1,68 @@
+"""前端构建产物契约：公网反向代理按白名单只放行 index.html、main.js、style.css 三个静态文件，
+且页面挂在 /llm-monitor/ 子路径下，所有资源和接口都必须是相对路径。"""
+
+import hashlib
+import re
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from fastapi.testclient import TestClient
+
+import hub
+
+STATIC = Path(__file__).resolve().parents[1] / "static"
+
+
+def read(name):
+    return (STATIC / name).read_text(encoding="utf-8")
+
+
+def test_static_dir_holds_only_whitelisted_files():
+    assert sorted(p.name for p in STATIC.iterdir()) == [
+        "index.html",
+        "main.js",
+        "style.css",
+    ]
+
+
+def test_index_references_are_relative_and_versioned():
+    html = read("index.html")
+    digest = hashlib.sha256(
+        (STATIC / "main.js").read_bytes() + (STATIC / "style.css").read_bytes()
+    ).hexdigest()[:10]
+    assert f'src="./main.js?v={digest}"' in html
+    assert f'href="./style.css?v={digest}"' in html
+    # 根路径引用会绕过 /llm-monitor/ 前缀
+    assert not re.search(r'(?:src|href)="/(?!/)', html)
+    # Cloudflare Rocket Loader 不得改写模块脚本
+    assert re.search(r'<script type="module" data-cfasync="false"', html)
+
+
+def test_bundle_has_no_root_relative_api_or_asset_paths():
+    js = read("main.js")
+    css = read("style.css")
+    assert not re.search(r"[\"'`]/api/", js)
+    assert '"./api/"' in js or "'./api/'" in js or "`./api/`" in js
+    assert not re.search(r"url\(\s*['\"]?/(?!/)", css)
+
+
+def test_bundle_only_calls_gateway_whitelisted_endpoints():
+    # 公网网关只放行固定的接口路径；档位、历史与横评都经由 tools/{tool}/subscription
+    js = read("main.js")
+    for path in ("compare/subscriptions", "/history", "api/subscriptions", "ingest"):
+        assert path not in js, path
+    assert "/subscription" in js
+
+
+def test_hub_serves_bundle(tmp_path, monkeypatch):
+    monkeypatch.setenv("SYNC_PRICES", "0")
+    monkeypatch.setattr(hub, "DB", tmp_path / "test.db")
+    monkeypatch.setattr(hub, "KEY", "")
+    monkeypatch.setattr(hub, "TZ", ZoneInfo("America/New_York"))
+    with TestClient(hub.app) as c:
+        r = c.get("/")
+        assert r.status_code == 200 and "text/html" in r.headers["content-type"]
+        assert '<div id="app">' in r.text
+        for name, kind in (("main.js", "javascript"), ("style.css", "text/css")):
+            r = c.get(f"/{name}?v=test")
+            assert r.status_code == 200 and kind in r.headers["content-type"], name

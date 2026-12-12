@@ -1,0 +1,47 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 运行数据：数据库、采集断点、日志、截图与验收脚本都在 runtime/
+runtime/
+*.db
+*.db-*
+*.sqlite
+*.sqlite*
+state.json*
+*.log
+
+# 密钥与本机配置（示例文件除外）
+.env
+.env.*
+!.env.example
+*.env
+
+# 打包产物、截图与备份
+*.zip
+*.png
+*.jpg
+*.jpeg
+*.webp
+screenshots/
+backup/
+backups/
+*-backup*/
+static-legacy-*/
+
+# 前端
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# 编辑器与系统文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

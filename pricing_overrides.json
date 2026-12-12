@@ -1,0 +1,46 @@
+{
+  "deepseek-flash": {
+    "input_per_1m": 0.15,
+    "output_per_1m": 0.6,
+    "cache_read_per_1m": 0.003,
+    "cache_write_per_1m": 0.15,
+    "supports_peak_pricing": true
+  },
+  "deepseek-v4-pro": {
+    "input_per_1m": 0.66,
+    "output_per_1m": 1.98,
+    "cache_read_per_1m": 0.022,
+    "cache_write_per_1m": 0.66,
+    "supports_peak_pricing": true
+  },
+  "V4.1-Flash": {
+    "alias": "deepseek-flash"
+  },
+  "deepseek-v4.1-flash": {
+    "alias": "deepseek-flash"
+  },
+  "V4-Pro": {
+    "alias": "deepseek-v4-pro"
+  },
+  "gemini-4-carbon": {
+    "alias": "gemini/gemini-4-carbon"
+  },
+  "gemini-4-hydrogen": {
+    "alias": "gemini/gemini-4-hydrogen"
+  },
+  "gemini-4-neon": {
+    "alias": "gemini/gemini-4-neon"
+  },
+  "mimo-v2.6-pro": {
+    "alias": "xiaomi_mimo/mimo-v2.6-pro"
+  },
+  "claude-opus-5-5-medium": {
+    "alias": "claude-opus-5-5"
+  },
+  "gemini-4-argon-trial": {
+    "alias": "gemini/gemini-4-argon"
+  },
+  "gemini-4-hydrogen-control": {
+    "alias": "gemini/gemini-4-hydrogen"
+  }
+}
