@@ -1,4 +1,4 @@
-"""访客只读榜单（房间密钥免登录查看）与模型生成速率（tok/s）：采集、迁移、回填与抗噪口径。"""
+"""模型生成速率（tok/s）：耗时采集、迁移、回填与抗噪口径。"""
 
 import json
 import sqlite3
@@ -10,175 +10,13 @@ from fastapi.testclient import TestClient
 import adapters as a
 import collector
 import hub
-from tests.test_leaderboard import HUB_KEY, PRIVATE, ev, host, month_now, peer, sync
 from tests.test_monitor import encode
-from tests.test_subscription_history import client, ingest  # noqa: F401
-
-PUBLIC = "/api/leaderboard/public"
-# 访客榜单条目只允许出现这些字段
-PUBLIC_ENTRY = {
-    "key",
-    "display_name",
-    "is_host",
-    "month",
-    "total_cost_usd",
-    "total_tokens",
-    "by_tool",
-    "roi",
-    "updated_at",
-    "value",
-    "rank",
-    "gap_to_first",
-}
-
-
-@pytest.fixture(autouse=True)
-def fresh_limiter(monkeypatch):
-    monkeypatch.setattr(hub, "_lb_hits", {})
-
-
-def view(c, token, **params):
-    return c.get(PUBLIC, params=params, headers={"X-Room-Token": token})
-
-
-# ---------- 访客只读榜单 ----------
-
-
-def test_public_board_requires_open_room_and_room_token(client, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(hub, "KEY", HUB_KEY)
-    auth = {"Authorization": "Bearer " + HUB_KEY}
-    # 房间未开启：404（不需要也不接受 API_KEY）
-    assert client.get(PUBLIC).status_code == 404
-    assert view(client, "x" * 24).status_code == 404
-    token = host(client, headers=auth)["room_token"]
-    # 缺少或错误的房间密钥：401；API_KEY 不能代替房间密钥
-    assert client.get(PUBLIC).status_code == 401
-    assert view(client, "wrong-token-" + "0" * 12).status_code == 401
-    assert view(client, HUB_KEY).status_code == 401
-    # 只认 X-Room-Token 请求头，不接受 Authorization 里的房间密钥
-    r = client.get(PUBLIC, headers={"Authorization": "Bearer " + token})
-    assert r.status_code == 401
-    assert view(client, token).status_code == 200
-    # 房间密钥打不开任何私密接口，私密接口仍必须带 API_KEY
-    room = {"X-Room-Token": token}
-    for path in (
-        "/api/summary",
-        "/api/sessions",
-        "/api/pricing",
-        "/api/nodes",
-        "/api/leaderboard",
-        "/api/tools/codex/detail",
-        "/api/tools/codex/subscription",
-    ):
-        assert client.get(path, headers=room).status_code == 401, path
-        assert client.get(path).status_code == 401, path
-    assert (
-        client.post("/api/leaderboard/config", json={}, headers=room).status_code == 401
-    )
-    # 只读：没有任何写入方法
-    assert client.post(PUBLIC, json={}, headers=room).status_code == 405
-    assert client.delete(PUBLIC, headers=room).status_code == 405
-    # 关闭房间后立即 404；重置密钥后旧链接失效
-    client.post("/api/leaderboard/config", json={"enabled": False}, headers=auth)
-    assert view(client, token).status_code == 404
-    new = client.post(
-        "/api/leaderboard/config",
-        json={"enabled": True, "regenerate_token": True},
-        headers=auth,
-    ).json()["config"]["room_token"]
-    assert view(client, token).status_code == 401
-    assert view(client, new).status_code == 200
-
-
-def test_public_board_is_sanitized_ranked_and_read_only(client):  # noqa: F811
-    ingest(client, [ev("codex", "c1", 3_000_000)], [])
-    cfg = host(client)
-    token = cfg["room_token"]
-    month = month_now()
-    alice = peer("friend-0001", "Alice", month, {"claude_code": (9, 2e6)}, 2.5, 100)
-    bob = peer("friend-0002", "Bob", month, {"codex": (1, 1e6)})
-    assert sync(client, token, alice).status_code == 200
-    assert sync(client, token, bob).status_code == 200
-
-    board = view(client, token).json()
-    assert set(board) == {
-        "host",
-        "month",
-        "current_month",
-        "months",
-        "sort",
-        "tool",
-        "members",
-        "entries",
-        "unranked",
-        "server_time",
-    }
-    assert board["host"] == "房主" and board["members"] == 3
-    assert [e["display_name"] for e in board["entries"]] == ["Alice", "房主", "Bob"]
-    assert [e["rank"] for e in board["entries"]] == [1, 2, 3]
-    assert [e["is_host"] for e in board["entries"]] == [False, True, False]
-    for e in board["entries"]:
-        assert set(e) == PUBLIC_ENTRY
-        assert len(e["key"]) == 12
-    # 不泄露成员标识、房间密钥、月费、配置与本机明细
-    text = json.dumps(board, ensure_ascii=False)
-    for bit in (
-        *PRIVATE,
-        token,
-        cfg["peer_id"],
-        "friend-0001",
-        "friend-0002",
-        "monthly_fee",
-        "room_token",
-        "config",
-        "remote_hub_url",
-    ):
-        assert bit not in text, bit
-    assert board["entries"][0]["roi"] == 2.5
-    # 排序与工具筛选与私有榜单一致
-    by_tokens = view(client, token, sort="tokens").json()
-    assert [e["display_name"] for e in by_tokens["entries"]] == ["房主", "Alice", "Bob"]
-    claude = view(client, token, tool="claude_code").json()
-    assert [e["display_name"] for e in claude["entries"]] == ["Alice"]
-    assert view(client, token, month="2026-13").status_code == 422
-    assert view(client, token, sort="drop").status_code == 422
-
-    # 房主数据按本机实时计算，但访客请求不写库
-    with hub.connect() as db:
-        before = db.execute(
-            "select total_tokens,updated_at from leaderboard_entries where is_self=1"
-        ).fetchall()
-    ingest(client, [ev("codex", "c2", 2_000_000)], [])
-    fresh = view(client, token, sort="tokens").json()["entries"]
-    assert next(e for e in fresh if e["is_host"])["total_tokens"] == 5_000_000
-    with hub.connect() as db:
-        after = db.execute(
-            "select total_tokens,updated_at from leaderboard_entries where is_self=1"
-        ).fetchall()
-    assert [tuple(r) for r in after] == [tuple(r) for r in before]
-
-
-def test_public_board_rate_limit_counts_failures(client, monkeypatch):  # noqa: F811
-    token = host(client)["room_token"]
-    monkeypatch.setattr(hub, "LB_RATE", (3, 60.0))
-    codes = [view(client, "wrong-token-" + "0" * 12).status_code for _ in range(3)]
-    codes.append(view(client, token).status_code)
-    assert codes == [401, 401, 401, 429]
-    # 访客榜单与联机同步各自计数，互不挤占
-    body = peer("friend-0001", "Alice", month_now(), {"codex": (5, 5e6)})
-    assert sync(client, token, body).status_code == 200
-
-
-def test_board_page_is_served_without_api_key(tmp_path, monkeypatch):
-    monkeypatch.setenv("SYNC_PRICES", "0")
-    monkeypatch.setattr(hub, "DB", tmp_path / "test.db")
-    monkeypatch.setattr(hub, "KEY", HUB_KEY)
-    with TestClient(hub.app) as c:
-        r = c.get("/board")
-        assert r.status_code == 200 and "text/html" in r.headers["content-type"]
-        assert '<div id="app">' in r.text and r.headers["cache-control"] == "no-store"
-        assert c.get("/api/summary").status_code == 401
-
+from tests.test_subscription_history import (  # noqa: F401
+    ADMIN_AUTH,
+    ADMIN_KEY,
+    client,
+    ingest,
+)
 
 # ---------- 耗时采集 ----------
 
@@ -401,8 +239,8 @@ def test_old_database_gains_duration_column_without_losing_rows(tmp_path, monkey
         )
     monkeypatch.setenv("SYNC_PRICES", "0")
     monkeypatch.setattr(hub, "DB", db_path)
-    monkeypatch.setattr(hub, "KEY", "")
-    with TestClient(hub.app) as c:
+    monkeypatch.setattr(hub, "KEY", ADMIN_KEY)
+    with TestClient(hub.app, headers=ADMIN_AUTH) as c:
         rows = c.get("/api/sessions?session_id=s").json()
         assert len(rows) == 1 and rows[0]["duration_ms"] is None
         assert rows[0]["cost_usd"] == 0.5 and rows[0]["output_tokens"] == 50

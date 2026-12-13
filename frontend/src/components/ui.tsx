@@ -447,3 +447,26 @@ export function Divider({ class: cls = "" }: { class?: string }) {
 export function Dim({ on, children, class: cls = "" }: { on: boolean; children: ComponentChildren; class?: string }) {
   return <div class={`transition-opacity duration-200 ${on ? "opacity-55" : ""} ${cls}`}>{children}</div>;
 }
+
+/** 开关（与分段控件同高） */
+export function Toggle({ on, onChange, children, disabled }: { on: boolean; onChange: (v: boolean) => void; children: ComponentChildren; disabled?: boolean }) {
+  return (
+    <button type="button" role="switch" aria-checked={on} class="switch-chip" disabled={disabled} onClick={() => onChange(!on)}>
+      <span class="switch-track" aria-hidden="true">
+        <span class="switch-knob" />
+      </span>
+      {children}
+    </button>
+  );
+}
+
+/** 表单字段：标签 + 控件 + 说明 */
+export function Field({ label, hint, children }: { label: ComponentChildren; hint?: ComponentChildren; children: ComponentChildren }) {
+  return (
+    <label class="grid gap-1 text-[11.5px] text-ink-3">
+      {label}
+      {children}
+      {hint && <span class="leading-relaxed text-ink-4">{hint}</span>}
+    </label>
+  );
+}

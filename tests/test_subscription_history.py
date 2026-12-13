@@ -10,14 +10,17 @@ import adapters as a
 import hub
 import plans
 
+ADMIN_KEY = "test-admin-key"  # 测试用假密钥：Bearer API_KEY 视为管理员
+ADMIN_AUTH = {"Authorization": "Bearer " + ADMIN_KEY}
+
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("SYNC_PRICES", "0")
     monkeypatch.setattr(hub, "DB", tmp_path / "test.db")
-    monkeypatch.setattr(hub, "KEY", "")
+    monkeypatch.setattr(hub, "KEY", ADMIN_KEY)
     monkeypatch.setattr(hub, "TZ", ZoneInfo("America/New_York"))
-    with TestClient(hub.app) as c:
+    with TestClient(hub.app, headers=ADMIN_AUTH) as c:
         r = c.post(
             "/api/pricing",
             json={
@@ -234,7 +237,7 @@ def test_history_normalizes_across_tiers_and_flags_nerf(client):
 
     now = datetime(2026, 5, 20, 12, tzinfo=hub.UTC)
     with hub.connect() as db:
-        view = hub.subscription_view(db, "codex", now)
+        view = hub.subscription_view(db, 1, "codex", now)
     months = view["months"]
     assert [m["start"] for m in months] == ["2026-05-01", "2026-04-01", "2026-02-01"]
     may, april, feb = months

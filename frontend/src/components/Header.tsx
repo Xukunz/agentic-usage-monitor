@@ -1,6 +1,5 @@
-import { KeyRound, Layers, LayoutDashboard, ListTree, Moon, Sun, Tags, Trophy, WifiOff, type LucideIcon } from "lucide-preact";
+import { Layers, LayoutDashboard, ListTree, Moon, Sun, Tags, Trophy, WifiOff, type LucideIcon } from "lucide-preact";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { authRequired, GATEWAY } from "../lib/api";
 import { fmtAgoShort, fmtFullDateTime, fmtInt } from "../lib/format";
 import {
   liveStatus,
@@ -18,6 +17,7 @@ import {
 import type { NodeInfo, NodeStatus } from "../lib/types";
 import { LogoMark, OsIcon } from "./icons";
 import { Popover } from "./ui";
+import { UserMenu } from "./UserMenu";
 
 export const NAV: { page: Page; label: string; icon: LucideIcon }[] = [
   { page: "overview", label: "用量概览", icon: LayoutDashboard },
@@ -309,17 +309,7 @@ export function Header() {
           <NodeCluster />
           <span class="mx-1 hidden h-5 w-px bg-line-2 sm:block" />
           <ThemeToggle />
-          {!GATEWAY && (
-            <button
-              type="button"
-              class="btn btn-ghost btn-icon"
-              aria-label="设置访问密钥"
-              title="访问密钥"
-              onClick={() => (authRequired.value = true)}
-            >
-              <KeyRound size={16} />
-            </button>
-          )}
+          <UserMenu />
         </div>
       </div>
     </header>

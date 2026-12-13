@@ -3,6 +3,7 @@ import {
   Calculator,
   CornerDownRight,
   Database,
+  Lock,
   Moon,
   Pencil,
   Plus,
@@ -204,7 +205,9 @@ function PriceRow({
   onDraft,
   onCancel,
   onSave,
+  readonly,
 }: {
+  readonly: boolean;
   pattern: string;
   book: Book;
   usage?: Agg;
@@ -348,7 +351,7 @@ function PriceRow({
               保存
             </button>
           </>
-        ) : (
+        ) : readonly ? null : (
           <button type="button" class="btn btn-sm" onClick={onEdit}>
             <Pencil size={12} /> {entry?.source === "local" ? "编辑" : resolved ? "覆盖" : "定价"}
           </button>
@@ -405,6 +408,7 @@ export function Pricing() {
   const [bulk, setBulk] = useState(false);
 
   const book: Book = p.data?.prices ?? {};
+  const editable = p.data?.editable ?? false;
   const models = p.data?.models ?? [];
 
   const groups = useMemo(() => {
@@ -532,6 +536,7 @@ export function Pricing() {
 
   const row = (x: Item) => (
     <PriceRow
+      readonly={!editable}
       key={x.pattern}
       pattern={x.pattern}
       book={book}
@@ -558,12 +563,21 @@ export function Pricing() {
         }
         meta={<DataMeta fetchedAt={p.fetchedAt} fetching={p.fetching} onRefresh={() => void p.reload()} />}
         actions={
-          <button type="button" class="btn" onClick={() => void runRecalc()} disabled={recalc || loading} title="按当前价格库重新计算全部历史事件的 API 等价费用">
-            {recalc ? <Spinner size={14} /> : <Calculator size={14} />}
-            {recalc ? "重算中…" : "重算历史费用"}
-          </button>
+          editable ? (
+            <button type="button" class="btn" onClick={() => void runRecalc()} disabled={recalc || loading} title="按当前价格库重新计算全站全部历史事件的 API 等价费用">
+              {recalc ? <Spinner size={14} /> : <Calculator size={14} />}
+              {recalc ? "重算中…" : "重算历史费用"}
+            </button>
+          ) : undefined
         }
       />
+
+      {p.data && !editable && (
+        <div class="mb-4 flex items-start gap-2.5 rounded-xl border border-line bg-surface-2 px-4 py-3 text-[12.5px] leading-relaxed text-ink-2">
+          <Lock size={14} class="mt-0.5 flex-none text-ink-3" />
+          <span>全局基准定价由管理员统一维护，所有成员的等效美金都按同一份价格计算，排行榜因此可比。这里只读展示你用过的模型及其单价。</span>
+        </div>
+      )}
 
       {!p.data && p.error ? (
         <div class="card">
@@ -634,9 +648,9 @@ export function Pricing() {
                 </span>
               }
               title="本地覆盖 · 暂无用量"
-              sub="为尚未出现的模型提前定价，或建立别名"
+              sub={editable ? "为尚未出现的模型提前定价，或建立别名" : "管理员为尚未出现的模型提前设置的价格"}
               aside={
-                <form
+                editable && <form
                   class="flex w-full items-center gap-2 sm:w-auto"
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -672,7 +686,7 @@ export function Pricing() {
                 </span>
               }
               title="价格库检索"
-              sub={`在 ${fmtInt(stats.total)} 条价格中查找，可直接建立本地覆盖`}
+              sub={`在 ${fmtInt(stats.total)} 条价格中查找${editable ? "，可直接建立本地覆盖" : ""}`}
               aside={
                 <label class="relative w-full sm:w-[300px]">
                   <Search size={14} class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ink-3" />

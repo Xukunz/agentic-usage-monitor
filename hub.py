@@ -1,15 +1,13 @@
 import asyncio
 import hashlib
-import json
 import logging
 import math
 import os
+import re
 import secrets
 import sqlite3
 import statistics
 import time
-import urllib.error
-import urllib.request
 from calendar import monthrange
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -18,7 +16,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import (
@@ -26,12 +24,12 @@ from pydantic import (
     BaseModel,
     Field,
     StringConstraints,
-    ValidationError,
     field_validator,
     model_validator,
 )
 from tzlocal import get_localzone
 
+import accounts
 import leaderboard as lb
 import plans
 import pricing
@@ -39,6 +37,8 @@ from adapters import is_auto_review, iso
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.getenv("DB_FILE", ROOT / "runtime/hub.db"))
+ADMIN_ID = 1  # 初始管理员；旧版全局 API_KEY 映射到这个账号
+LOG = logging.getLogger("hub")
 TZ = (
     ZoneInfo(os.environ["APP_TIMEZONE"])
     if os.getenv("APP_TIMEZONE")
@@ -90,30 +90,185 @@ async def daily():
         await asyncio.sleep(86400)
 
 
+# ───────────── 启动迁移：单用户库 → 多用户 ─────────────
+
+
+def table_columns(db, table):
+    return {r["name"] for r in db.execute(f"pragma table_info({table})")}
+
+
+def has_table(db, table):
+    return (
+        db.execute(
+            "select 1 from sqlite_master where type='table' and name=?", (table,)
+        ).fetchone()
+        is not None
+    )
+
+
+def needs_migration(db):
+    return has_table(db, "usage_events") and "user_id" not in table_columns(
+        db, "usage_events"
+    )
+
+
+def backup_db(reason):
+    """迁移前用 SQLite 在线备份把整个库复制一份（仅本机用户可读）。"""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    dest = DB.with_name(f"{DB.stem}-before-{reason}-{stamp}.db")
+    src, dst = sqlite3.connect(DB), sqlite3.connect(dest)
+    try:
+        src.backup(dst)
+    finally:
+        src.close()
+        dst.close()
+    os.chmod(dest, 0o600)
+    return dest
+
+
+def rebuild(db, table, columns, copy):
+    """按 (user_id, …) 重建主键 / 唯一约束；旧行原样复制，user_id 取默认值 1。"""
+    if not has_table(db, table) or "user_id" in table_columns(db, table):
+        return
+    db.execute(f"alter table {table} rename to {table}_single_user")
+    db.execute(f"create table {table}({columns})")
+    db.execute(f"insert into {table}({copy}) select {copy} from {table}_single_user")
+    db.execute(f"drop table {table}_single_user")
+
+
+def migrate(db):
+    """给全部个人数据表加 user_id（历史数据全部归管理员 id=1），并把按机器 / 键唯一的表改为按用户唯一。
+
+    整个迁移在一个事务里完成：要么全部生效，要么保持原样。
+    """
+    db.execute("begin immediate")
+    if has_table(db, "quota_snapshots") and "quota_group" not in table_columns(
+        db, "quota_snapshots"
+    ):
+        db.execute(
+            "alter table quota_snapshots add column quota_group text not null default ''"
+        )
+    # 单轮生成耗时（毫秒，可空）：历史行保持 NULL
+    if "duration_ms" not in table_columns(db, "usage_events"):
+        db.execute("alter table usage_events add column duration_ms real")
+    for table in ("usage_events", "quota_snapshots"):
+        if has_table(db, table) and "user_id" not in table_columns(db, table):
+            db.execute(
+                f"alter table {table} add column user_id integer not null default 1"
+            )
+    rebuild(
+        db,
+        "agent_heartbeats",
+        "user_id INTEGER NOT NULL DEFAULT 1, machine_id TEXT NOT NULL, os TEXT, last_seen_at TEXT,"
+        " last_sync_count INTEGER, status TEXT, PRIMARY KEY(user_id, machine_id)",
+        "machine_id,os,last_seen_at,last_sync_count,status",
+    )
+    rebuild(
+        db,
+        "agent_intervals",
+        "user_id INTEGER NOT NULL DEFAULT 1, machine_id TEXT NOT NULL, seconds INTEGER NOT NULL,"
+        " PRIMARY KEY(user_id, machine_id)",
+        "machine_id,seconds",
+    )
+    rebuild(
+        db,
+        "settings",
+        "user_id INTEGER NOT NULL DEFAULT 1, key TEXT NOT NULL, value REAL, PRIMARY KEY(user_id, key)",
+        "key,value",
+    )
+    rebuild(
+        db,
+        "subscription_plans",
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 1, tool TEXT NOT NULL,"
+        " plan_name TEXT NOT NULL, monthly_fee_usd REAL NOT NULL DEFAULT 0, effective_from TEXT NOT NULL,"
+        " note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, UNIQUE(user_id, tool, effective_from)",
+        "id,tool,plan_name,monthly_fee_usd,effective_from,note,created_at",
+    )
+    # 被按用户的新索引取代的旧索引
+    for index in ("by_tool", "by_session", "by_machine", "claude_by_message", "latest"):
+        db.execute(f"drop index if exists {index}")
+    db.execute("commit")
+
+
+ADMIN_PASSWORD_FILE = "admin-initial-password.txt"
+
+
+def admin_password_file():
+    return DB.parent / ADMIN_PASSWORD_FILE
+
+
+def bootstrap_admin(db):
+    """首次启动（或从单用户版升级）时创建 id=1 的管理员。
+
+    密码取环境变量 ADMIN_PASSWORD；未设置时随机生成，写入 runtime/admin-initial-password.txt（权限 600），
+    日志里只提示文件位置，不打印密码。
+    """
+    if db.execute("select 1 from users limit 1").fetchone():
+        return
+    username = (os.getenv("ADMIN_USERNAME") or "admin").strip()
+    if not re.fullmatch(accounts.USERNAME_PATTERN, username):
+        raise SystemExit("ADMIN_USERNAME 只能包含字母、数字和 _ . -，长度 3–32")
+    password = os.getenv("ADMIN_PASSWORD") or ""
+    generated = not password
+    if generated:
+        password = accounts.new_password()
+    elif not accounts.PASSWORD_MIN <= len(password) <= accounts.PASSWORD_MAX:
+        raise SystemExit("ADMIN_PASSWORD 长度需为 8–128 位")
+    name, share = "管理员", 1
+    if has_table(db, "leaderboard_config"):
+        row = db.execute(
+            "select display_name,share_roi from leaderboard_config where id=1"
+        ).fetchone()
+        if row:
+            name, share = row["display_name"], row["share_roi"]
+    db.execute(
+        "insert into users(id,username,display_name,password_hash,role,ingest_token,show_in_leaderboard,share_roi,created_at)"
+        " values(?,?,?,?,'admin',?,1,?,?)",
+        (
+            ADMIN_ID,
+            username,
+            name,
+            accounts.hash_password(password),
+            accounts.new_ingest_token(),
+            share,
+            iso(datetime.now(UTC)),
+        ),
+    )
+    if generated:
+        path = admin_password_file()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(
+                "刻度 · 初始管理员账号\n"
+                f"用户名：{username}\n"
+                f"初始密码：{password}\n"
+                "登录后请在右上角「个人设置」里修改密码，修改后本文件会自动删除。\n"
+            )
+        LOG.warning(
+            "已创建初始管理员「%s」，初始密码写在 %s（仅本机用户可读）", username, path
+        )
+
+
 @asynccontextmanager
 async def lifespan(app):
     DB.parent.mkdir(exist_ok=True, parents=True)
     with connect() as db:
+        legacy = needs_migration(db)
+    if legacy:
+        LOG.warning("升级为多用户数据库，已先备份到 %s", backup_db("multiuser"))
+    with connect() as db:
+        if legacy:
+            migrate(db)
         db.executescript((ROOT / "schema.sql").read_text())
-        if "quota_group" not in {
-            r["name"] for r in db.execute("pragma table_info(quota_snapshots)")
-        }:
-            db.execute(
-                "alter table quota_snapshots add column quota_group text not null default ''"
-            )
-        # 单轮生成耗时（毫秒，可空）：旧库平滑加列，历史行保持 NULL，不丢数据
-        if "duration_ms" not in {
-            r["name"] for r in db.execute("pragma table_info(usage_events)")
-        }:
-            db.execute("alter table usage_events add column duration_ms real")
+        bootstrap_admin(db)
         pricing.init_prices(db)
-        seed_plans(db, datetime.now(UTC))
+        now = datetime.now(UTC)
+        for (uid,) in db.execute("select id from users").fetchall():
+            seed_plans(db, uid, now)
         lb_config(db)
     tasks = []
     if os.getenv("SYNC_PRICES", "1") != "0":
         tasks.append(asyncio.create_task(daily()))
-    if os.getenv("LEADERBOARD_SYNC", "1") != "0":
-        tasks.append(asyncio.create_task(leaderboard_loop()))
     yield
     for task in tasks:
         task.cancel()
@@ -124,28 +279,138 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
-# 只认房间密钥（在接口内校验）、不接受也不需要 API_KEY 的接口：联机同步与访客只读榜单
+# ───────────── 鉴权 ─────────────
+# 网页：登录后下发 HttpOnly 会话 Cookie；Cookie 鉴权的写请求还必须带自定义请求头（防跨站伪造）。
+# 采集端：Authorization: Bearer <个人采集令牌>，只能用于上报。
+# 兼容：Bearer <全局 API_KEY> 视为管理员（id=1），旧版采集端与脚本无需改动。
+
 LB_PUBLIC_PATH = "/api/leaderboard/public"
-ROOM_PATHS = (lb.SYNC_PATH, LB_PUBLIC_PATH)
+OPEN_PATHS = {
+    "/api/auth/login",
+    "/api/auth/register",
+    "/api/auth/logout",
+    LB_PUBLIC_PATH,
+}
+TOKEN_PATHS = {"/api/ingest"}  # 只接受 Bearer 令牌（采集令牌或 API_KEY）
+USER_COLUMNS = "id,username,display_name,role,show_in_leaderboard,share_roi,created_at"
+_hits: dict[str, deque] = {}
+
+
+def rate_ok(bucket, key, limit, window):
+    """进程内滑动窗口计数；超过 limit 返回 False（本次也计入，持续刷接口会一直被拒）。"""
+    now = time.monotonic()
+    q = _hits.setdefault(f"{bucket}|{key}", deque())
+    while q and now - q[0] > window:
+        q.popleft()
+    q.append(now)
+    if len(_hits) > 5000:
+        for k in [k for k, v in _hits.items() if not v or now - v[-1] > 3600]:
+            _hits.pop(k, None)
+    return len(q) <= limit
+
+
+def recent_hits(bucket, key, window):
+    q = _hits.get(f"{bucket}|{key}")
+    if not q:
+        return 0
+    now = time.monotonic()
+    while q and now - q[0] > window:
+        q.popleft()
+    return len(q)
+
+
+def client_source(req):
+    return f"{req.client.host if req.client else ''}|{req.headers.get('x-real-ip', '')}"
+
+
+def bearer(req):
+    value = req.headers.get("authorization", "")
+    return value[7:].strip() if value[:7].lower() == "bearer " else ""
+
+
+def user_dict(row):
+    u = {k: row[k] for k in USER_COLUMNS.split(",")}
+    u["show_in_leaderboard"] = bool(u["show_in_leaderboard"])
+    u["share_roi"] = bool(u["share_roi"])
+    return u
+
+
+def authenticate(req):
+    """返回 (用户, 方式)；方式为 api_key / ingest / session。无有效凭据时用户为 None。"""
+    token = bearer(req)
+    with connect() as db:
+        if token:
+            if KEY and secrets.compare_digest(token.encode(), KEY.encode()):
+                row = db.execute(
+                    f"select {USER_COLUMNS} from users where id=?", (ADMIN_ID,)
+                ).fetchone()
+                return (user_dict(row) if row else None), "api_key"
+            row = db.execute(
+                f"select {USER_COLUMNS} from users where ingest_token=?", (token,)
+            ).fetchone()
+            return (user_dict(row) if row else None), "ingest"
+        cookie = req.cookies.get(accounts.SESSION_COOKIE, "")
+        if not cookie:
+            return None, "session"
+        row = db.execute(
+            f"select {', '.join('u.' + c for c in USER_COLUMNS.split(','))} from user_sessions s"
+            " join users u on u.id=s.user_id where s.session_token_hash=? and s.expires_at>?",
+            (accounts.token_digest(cookie), iso(datetime.now(UTC))),
+        ).fetchone()
+        return (user_dict(row) if row else None), "session"
+
+
+def csrf_ok(req):
+    return req.headers.get(accounts.CSRF_HEADER, "").lower() == accounts.CSRF_VALUE
+
+
+def reject(status, detail):
+    return JSONResponse(
+        {"detail": detail}, status, headers={"Cache-Control": "no-store"}
+    )
 
 
 @app.middleware("http")
 async def auth(req: Request, call_next):
+    path = req.url.path
     if (
-        req.url.path.startswith("/api/")
-        and req.url.path not in ROOM_PATHS
-        and KEY
-        and not secrets.compare_digest(
-            req.headers.get("authorization", "").encode(), ("Bearer " + KEY).encode()
-        )
-    ):
-        return JSONResponse({"detail": "Unauthorized"}, 401)
-    if (
-        req.method == "POST"
+        req.method in ("POST", "PUT", "PATCH")
         and req.headers.get("content-type", "").split(";")[0] != "application/json"
     ):
-        return JSONResponse({"detail": "JSON required"}, 415)
+        return reject(415, "JSON required")
+    if path.startswith("/api/"):
+        unsafe = req.method not in ("GET", "HEAD", "OPTIONS")
+        if path in OPEN_PATHS:
+            if unsafe and path != LB_PUBLIC_PATH and not csrf_ok(req):
+                return reject(403, "缺少请求来源校验头")
+            return await call_next(req)
+        user, via = await asyncio.to_thread(authenticate, req)
+        if user is None:
+            return reject(401, "未登录或登录已过期")
+        if path in TOKEN_PATHS:
+            if via == "session":
+                return reject(401, "上报接口需要采集令牌")
+        elif via == "ingest":
+            return reject(403, "采集令牌只能用于上报数据")
+        elif via == "session" and unsafe and not csrf_ok(req):
+            return reject(403, "缺少请求来源校验头")
+        req.state.user = user
+        req.state.via = via
     return await call_next(req)
+
+
+def current_user(req: Request) -> dict:
+    return req.state.user
+
+
+def admin_user(user: Annotated[dict, Depends(current_user)]) -> dict:
+    if user["role"] != "admin":
+        raise HTTPException(403, "需要管理员权限")
+    return user
+
+
+Me = Annotated[dict, Depends(current_user)]
+AdminMe = Annotated[dict, Depends(admin_user)]
 
 
 Tool = Literal["codex", "claude_code", "deepseek_harness", "antigravity"]
@@ -216,13 +481,21 @@ class Batch(BaseModel):
     sync_seconds: int | None = Field(None, ge=1, le=86400)
 
 
-def refresh_time(db):
-    r = db.execute("select value from settings where key='refresh'").fetchone()
+def refresh_time(db, uid):
+    r = db.execute(
+        "select value from settings where user_id=? and key='refresh'", (uid,)
+    ).fetchone()
     return r[0] if r else 0
 
 
+def scope(uid):
+    """事件 / 额度快照主键的用户前缀：管理员沿用旧格式（历史主键不变），其他用户的主键各自独立，互不覆盖。"""
+    return "" if uid == ADMIN_ID else f"u{uid}:"
+
+
 @app.post("/api/ingest")
-def ingest(b: Batch):
+def ingest(b: Batch, user: Me):
+    uid = user["id"]
     events = [item for item in b.events if not is_auto_review(item.model)]
     synced = len(events)
     if b.last_sync_count is not None:
@@ -230,19 +503,14 @@ def ingest(b: Batch):
         synced = max(0, b.last_sync_count - (len(b.events) - len(events)))
     with connect() as db:
         db.execute(
-            "insert or replace into agent_heartbeats values(?,?,?,?,?)",
-            (
-                b.machine_id,
-                b.os,
-                iso(time.time()),
-                synced,
-                "online",
-            ),
+            "insert or replace into agent_heartbeats(user_id,machine_id,os,last_seen_at,last_sync_count,status)"
+            " values(?,?,?,?,?,?)",
+            (uid, b.machine_id, b.os, iso(time.time()), synced, "online"),
         )
         if b.sync_seconds:
             db.execute(
-                "insert or replace into agent_intervals values(?,?)",
-                (b.machine_id, b.sync_seconds),
+                "insert or replace into agent_intervals(user_id,machine_id,seconds) values(?,?,?)",
+                (uid, b.machine_id, b.sync_seconds),
             )
         book = pricing.prices(db) if events else {}
         for item in events:
@@ -251,30 +519,34 @@ def ingest(b: Batch):
             # Forked project logs can repeat an assistant message under another session.
             if item.tool == "claude_code":
                 existing = db.execute(
-                    "select session_id from usage_events where tool='claude_code' and event_id=?",
-                    (item.event_id,),
+                    "select session_id from usage_events where user_id=? and tool='claude_code' and event_id=?",
+                    (uid, item.event_id),
                 ).fetchone()
                 if existing:
                     e["session_id"] = existing[0]
-            uid = event_uid(item.tool, e["session_id"], item.event_id)
+            key = event_uid(item.tool, e["session_id"], item.event_id, uid)
             tier, cost = pricing.quote(book, e)
             # 旧版采集端不上报耗时：重复上报时保留已有的耗时，不会被 NULL 覆盖
             db.execute(
-                """insert into usage_events(id,tool,machine_id,session_id,event_id,project_name,model,timestamp,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,pricing_tier,cost_usd,duration_ms)
-   values(:id,:tool,:machine,:session_id,:event_id,:project_name,:model,:timestamp,:input_tokens,:output_tokens,:cache_read_tokens,:cache_write_tokens,:tier,:cost,:duration_ms)
+                """insert into usage_events(id,tool,machine_id,session_id,event_id,project_name,model,timestamp,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,pricing_tier,cost_usd,duration_ms,user_id)
+   values(:id,:tool,:machine,:session_id,:event_id,:project_name,:model,:timestamp,:input_tokens,:output_tokens,:cache_read_tokens,:cache_write_tokens,:tier,:cost,:duration_ms,:user_id)
    on conflict(id) do update set timestamp=excluded.timestamp,model=excluded.model,project_name=excluded.project_name,
    input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,cache_read_tokens=excluded.cache_read_tokens,
    cache_write_tokens=excluded.cache_write_tokens,cost_usd=excluded.cost_usd,pricing_tier=excluded.pricing_tier,
    duration_ms=coalesce(excluded.duration_ms,usage_events.duration_ms)
-   where excluded.timestamp>=usage_events.timestamp""",
-                dict(e, id=uid, machine=b.machine_id, tier=tier, cost=cost),
+   where excluded.timestamp>=usage_events.timestamp and usage_events.user_id=excluded.user_id""",
+                dict(
+                    e, id=key, machine=b.machine_id, tier=tier, cost=cost, user_id=uid
+                ),
             )
         for q in b.quotas:
             stamp = iso(q.recorded_at)
             db.execute(
-                "insert or replace into quota_snapshots values(?,?,?,?,?,?,?,?,?)",
+                "insert or replace into quota_snapshots(id,tool,machine_id,recorded_at,window_5h_used_pct,"
+                "window_5h_resets_at,window_7d_used_pct,window_7d_resets_at,quota_group,user_id)"
+                " values(?,?,?,?,?,?,?,?,?,?)",
                 (
-                    f"{q.tool}:{b.machine_id}:{stamp}:{q.quota_group}",
+                    f"{scope(uid)}{q.tool}:{b.machine_id}:{stamp}:{q.quota_group}",
                     q.tool,
                     b.machine_id,
                     stamp,
@@ -283,17 +555,26 @@ def ingest(b: Batch):
                     q.window_7d_used_pct,
                     iso(q.window_7d_resets_at) if q.window_7d_resets_at else None,
                     q.quota_group,
+                    uid,
                 ),
             )
-        filled = fill_durations(db, b.durations)
-        return {"count": len(events), "refresh": refresh_time(db), "durations": filled}
+        for tool in sorted({item.tool for item in events}):
+            align_default_plan(db, uid, tool)
+        filled = fill_durations(db, uid, b.durations)
+        return {
+            "count": len(events),
+            "refresh": refresh_time(db, uid),
+            "durations": filled,
+        }
 
 
-def event_uid(tool, session_id, event_id):
-    return hashlib.sha256(f"{tool}:{session_id}:{event_id}".encode()).hexdigest()
+def event_uid(tool, session_id, event_id, uid=ADMIN_ID):
+    return hashlib.sha256(
+        f"{scope(uid)}{tool}:{session_id}:{event_id}".encode()
+    ).hexdigest()
 
 
-def fill_durations(db, fixes):
+def fill_durations(db, uid, fixes):
     """非破坏性回填：只写入耗时为空的已有轮次；找不到的轮次直接跳过。"""
     filled = 0
     for f in fixes:
@@ -302,41 +583,55 @@ def fill_durations(db, fixes):
         if f.tool == "claude_code":
             # 与入库时一致：分叉日志里重复的助手消息归到最早入库的会话
             row = db.execute(
-                "select id from usage_events where tool='claude_code' and event_id=?",
-                (f.event_id,),
+                "select id from usage_events where user_id=? and tool='claude_code' and event_id=?",
+                (uid, f.event_id),
             ).fetchone()
-            uid = row[0] if row else None
+            key = row[0] if row else None
         else:
-            uid = event_uid(f.tool, f.session_id, f.event_id)
-        if uid:
+            key = event_uid(f.tool, f.session_id, f.event_id, uid)
+        if key:
             filled += db.execute(
-                "update usage_events set duration_ms=? where id=? and duration_ms is null",
-                (f.duration_ms, uid),
+                "update usage_events set duration_ms=? where id=? and user_id=? and duration_ms is null",
+                (f.duration_ms, key, uid),
             ).rowcount
     return filled
 
 
 @app.post("/api/refresh")
-def refresh():
+def refresh(user: Me):
+    uid = user["id"]
     with connect() as db:
         db.execute("begin immediate")
         now = time.time()
-        if now - refresh_time(db) < 300:
+        if now - refresh_time(db, uid) < 300:
             raise HTTPException(429, "冷却中")
-        db.execute("insert or replace into settings values('refresh',?)", (now,))
+        db.execute(
+            "insert or replace into settings(user_id,key,value) values(?,'refresh',?)",
+            (uid, now),
+        )
         return {"next_at": now + 300}
 
 
 @app.get("/api/pricing")
-def get_prices():
+def get_prices(user: Me):
+    # 价表全站共享（只读）；模型列表只列当前用户自己用过的（管理员看全站）
     with connect() as db:
         book = pricing.prices(db)
-        models = [r[0] for r in db.execute("select distinct model from usage_events")]
-        return {"prices": book, "models": models}
+        if user["role"] == "admin":
+            rows = db.execute("select distinct model from usage_events")
+        else:
+            rows = db.execute(
+                "select distinct model from usage_events where user_id=?", (user["id"],)
+            )
+        return {
+            "prices": book,
+            "models": [r[0] for r in rows],
+            "editable": user["role"] == "admin",
+        }
 
 
 @app.post("/api/pricing")
-def price(p: pricing.Price):
+def price(p: pricing.Price, _: AdminMe):
     with connect() as db:
         pricing.put(db, p)
         if not pricing.resolve(pricing.prices(db), p.model_pattern):
@@ -345,7 +640,7 @@ def price(p: pricing.Price):
 
 
 @app.post("/api/recalculate")
-def recalculate():
+def recalculate(_: AdminMe):
     with connect() as db:
         db.execute("begin immediate")
         return {"updated": pricing.recalc(db)}
@@ -360,7 +655,7 @@ def pool_filter(name):
     return ""
 
 
-def window_values(db, q, now):
+def window_values(db, uid, q, now):
     result = {}
     pool = q["quota_group"]
     model_filter = pool_filter(pool)
@@ -376,9 +671,10 @@ def window_values(db, q, now):
             pct = cost = 0
         elif end and (not pool or model_filter):
             cost, missing = db.execute(
-                "select coalesce(sum(cost_usd),0),count(*)-count(cost_usd) from usage_events where tool=? and timestamp between ? and ?"
+                "select coalesce(sum(cost_usd),0),count(*)-count(cost_usd) from usage_events"
+                " where user_id=? and tool=? and timestamp between ? and ?"
                 + model_filter,
-                (q["tool"], iso(end - timedelta(hours=h)), reset),
+                (uid, q["tool"], iso(end - timedelta(hours=h)), reset),
             ).fetchone()
         result[k] = {
             "used_percent": pct,
@@ -393,22 +689,24 @@ def window_values(db, q, now):
     return result
 
 
-def windows(db, now, tools=("codex", "claude_code", "antigravity")):
+def windows(db, uid, now, tools=("codex", "claude_code", "antigravity")):
     out = {}
     for tool in tools:
         latest = db.execute(
-            "select recorded_at,machine_id from quota_snapshots where tool=? order by recorded_at desc limit 1",
-            (tool,),
+            "select recorded_at,machine_id from quota_snapshots where user_id=? and tool=?"
+            " order by recorded_at desc limit 1",
+            (uid, tool),
         ).fetchone()
         if not latest:
             continue
         current = out[tool] = dict(latest)
         groups = []
         for q in db.execute(
-            "select * from quota_snapshots where tool=? and recorded_at=? and machine_id=? order by quota_group",
-            (tool, *latest),
+            "select * from quota_snapshots where user_id=? and tool=? and recorded_at=? and machine_id=?"
+            " order by quota_group",
+            (uid, tool, *latest),
         ):
-            values = window_values(db, q, now)
+            values = window_values(db, uid, q, now)
             if q["quota_group"]:
                 groups.append({"name": q["quota_group"], **values})
             else:
@@ -421,11 +719,20 @@ def windows(db, now, tools=("codex", "claude_code", "antigravity")):
     return out
 
 
-def filters(tool, machine_id, model, session_id=None):
-    args = {k: v for k, v in locals().items() if v}
-    return " where " + " and ".join(f"{k}=?" for k in args) if args else "", list(
-        args.values()
+def filters(uid, tool, machine_id, model, session_id=None):
+    """WHERE 子句：始终先按 user_id 过滤，再叠加可选的工具 / 节点 / 模型 / 会话。"""
+    args = {"user_id": uid}
+    args.update(
+        (k, v)
+        for k, v in (
+            ("tool", tool),
+            ("machine_id", machine_id),
+            ("model", model),
+            ("session_id", session_id),
+        )
+        if v
     )
+    return " where " + " and ".join(f"{k}=?" for k in args), list(args.values())
 
 
 def empty():
@@ -514,20 +821,33 @@ def speed_stats(rows):
     return acc.result()
 
 
-def node_list(db, now):
+def node_list(db, uid, now):
     heartbeats = {
         r["machine_id"]: r
-        for r in db.execute("""
+        for r in db.execute(
+            """
         select h.*,coalesce(i.seconds,60) as sync_seconds
-        from agent_heartbeats h left join agent_intervals i using(machine_id)
+        from agent_heartbeats h left join agent_intervals i
+          on i.user_id=h.user_id and i.machine_id=h.machine_id
+        where h.user_id=?
         order by h.machine_id
-    """)
+    """,
+            (uid,),
+        )
     }
     counts = dict(
-        db.execute("select machine_id,count(*) from usage_events group by machine_id")
+        db.execute(
+            "select machine_id,count(*) from usage_events where user_id=? group by machine_id",
+            (uid,),
+        )
     )
+    # EXPECTED_NODES / NODE_ALIASES 是管理员在 hub.env 里的配置，只用于管理员自己的节点
+    own = uid == ADMIN_ID
+    aliases = NODE_ALIASES if own else {}
     nodes = []
-    for machine in dict.fromkeys([*EXPECTED_NODES, *heartbeats, *counts]):
+    for machine in dict.fromkeys(
+        [*(EXPECTED_NODES if own else []), *heartbeats, *counts]
+    ):
         row = heartbeats.get(machine)
         last = row["last_seen_at"] if row else None
         seconds = row["sync_seconds"] if row else 60
@@ -542,7 +862,7 @@ def node_list(db, now):
         nodes.append(
             {
                 "machine_id": machine,
-                "display_name": NODE_ALIASES.get(machine, machine),
+                "display_name": aliases.get(machine, machine),
                 "os": row["os"] if row else None,
                 "last_seen_at": last,
                 "last_sync_count": row["last_sync_count"] if row else 0,
@@ -557,11 +877,11 @@ def node_list(db, now):
 
 
 @app.get("/api/nodes")
-def nodes():
+def nodes(user: Me):
     with connect() as db:
         db.execute("begin")
         now = datetime.now(UTC)
-        return {"nodes": node_list(db, now), "server_time": iso(now)}
+        return {"nodes": node_list(db, user["id"], now), "server_time": iso(now)}
 
 
 PlanName = Annotated[
@@ -614,37 +934,42 @@ POOLS = {
 PLAN_COLUMNS = "id,tool,plan_name,monthly_fee_usd,effective_from,note,created_at"
 
 
-def billing_day(db, tool):
+def billing_day(db, uid, tool):
     if tool in METERED:
         return 1
     row = db.execute(
-        "select value from settings where key=?", ("subscription_day:" + tool,)
+        "select value from settings where user_id=? and key=?",
+        (uid, "subscription_day:" + tool),
     ).fetchone()
     return int(row[0]) if row else 1
 
 
-def save_billing_day(db, tool, day):
+def save_billing_day(db, uid, tool, day):
     db.execute(
-        "insert or replace into settings values(?,?)", ("subscription_day:" + tool, day)
+        "insert or replace into settings(user_id,key,value) values(?,?,?)",
+        (uid, "subscription_day:" + tool, day),
     )
 
 
-def plan_rows(db, tool=None):
-    where, args = (" where tool=?", (tool,)) if tool else ("", ())
+def plan_rows(db, uid, tool=None):
+    where, args = (" and tool=?", (uid, tool)) if tool else ("", (uid,))
     return [
         dict(r)
         for r in db.execute(
-            f"select {PLAN_COLUMNS} from subscription_plans{where} order by tool,effective_from,id",
+            f"select {PLAN_COLUMNS} from subscription_plans where user_id=?{where}"
+            " order by tool,effective_from,id",
             args,
         )
     ]
 
 
-def add_plan(db, tool, p):
+def add_plan(db, uid, tool, p):
     try:
         cur = db.execute(
-            "insert into subscription_plans(tool,plan_name,monthly_fee_usd,effective_from,note,created_at) values(?,?,?,?,?,?)",
+            "insert into subscription_plans(user_id,tool,plan_name,monthly_fee_usd,effective_from,note,created_at)"
+            " values(?,?,?,?,?,?,?)",
             (
+                uid,
                 tool,
                 p.plan_name,
                 p.monthly_fee_usd,
@@ -665,96 +990,133 @@ def add_plan(db, tool, p):
     )
 
 
-def remove_plan(db, plan_id, tool=None):
+def remove_plan(db, uid, plan_id, tool=None):
     row = db.execute(
-        "select tool from subscription_plans where id=?", (plan_id,)
+        "select tool from subscription_plans where id=? and user_id=?", (plan_id, uid)
     ).fetchone()
     if not row or (tool and row["tool"] != tool):
         raise HTTPException(404, "档位记录不存在")
     left = db.execute(
-        "select count(*) from subscription_plans where tool=?", (row["tool"],)
+        "select count(*) from subscription_plans where user_id=? and tool=?",
+        (uid, row["tool"]),
     ).fetchone()[0]
     if left <= 1:
         raise HTTPException(409, "每个工具至少保留一条档位记录")
-    db.execute("delete from subscription_plans where id=?", (plan_id,))
+    db.execute(
+        "delete from subscription_plans where id=? and user_id=?", (plan_id, uid)
+    )
 
 
-def seed_plans(db, now):
-    """首次启动时为每个工具写入默认档位，生效日取最早用量所在订阅月的首日。"""
+def default_plan_start(db, uid, tool, now):
+    first = db.execute(
+        "select min(timestamp) from usage_events where user_id=? and tool=?",
+        (uid, tool),
+    ).fetchone()[0]
+    start, _ = subscription_bounds(
+        datetime.fromisoformat(first) if first else now, billing_day(db, uid, tool)
+    )
+    return start.date().isoformat()
+
+
+def seed_plans(db, uid, now):
+    """为用户的每个工具写入默认档位，生效日取最早用量所在订阅月的首日（没有用量时取当前订阅月）。"""
     for tool, (name, fee) in plans.DEFAULT_PLANS.items():
         if db.execute(
-            "select 1 from subscription_plans where tool=? limit 1", (tool,)
+            "select 1 from subscription_plans where user_id=? and tool=? limit 1",
+            (uid, tool),
         ).fetchone():
             continue
-        first = db.execute(
-            "select min(timestamp) from usage_events where tool=?", (tool,)
-        ).fetchone()[0]
-        start, _ = subscription_bounds(
-            datetime.fromisoformat(first) if first else now, billing_day(db, tool)
-        )
         db.execute(
-            "insert into subscription_plans(tool,plan_name,monthly_fee_usd,effective_from,note,created_at) values(?,?,?,?,?,?)",
-            (tool, name, fee, start.date().isoformat(), "默认档位", iso(now)),
+            "insert into subscription_plans(user_id,tool,plan_name,monthly_fee_usd,effective_from,note,created_at)"
+            " values(?,?,?,?,?,?,?)",
+            (
+                uid,
+                tool,
+                name,
+                fee,
+                default_plan_start(db, uid, tool, now),
+                "默认档位",
+                iso(now),
+            ),
+        )
+
+
+def align_default_plan(db, uid, tool):
+    """新用户注册时默认档位从当月生效；之后补传了更早的历史，就把仍是唯一一条的默认档位前移到最早用量所在月。"""
+    rows = db.execute(
+        "select id,effective_from,note from subscription_plans where user_id=? and tool=?",
+        (uid, tool),
+    ).fetchall()
+    if len(rows) != 1 or rows[0]["note"] != "默认档位":
+        return
+    start = default_plan_start(db, uid, tool, datetime.now(UTC))
+    if start < rows[0]["effective_from"]:
+        db.execute(
+            "update subscription_plans set effective_from=? where id=?",
+            (start, rows[0]["id"]),
         )
 
 
 @app.get("/api/subscriptions")
-def list_plans(tool: Tool | None = None):
+def list_plans(user: Me, tool: Tool | None = None):
     with connect() as db:
-        return {"plans": plan_rows(db, tool)}
+        return {"plans": plan_rows(db, user["id"], tool)}
 
 
 @app.post("/api/subscriptions")
-def create_plan(p: PlanCreate):
+def create_plan(p: PlanCreate, user: Me):
     with connect() as db:
-        return {"plan": add_plan(db, p.tool, p)}
+        return {"plan": add_plan(db, user["id"], p.tool, p)}
 
 
 @app.delete("/api/subscriptions/{plan_id}")
-def delete_plan(plan_id: int):
+def delete_plan(plan_id: int, user: Me):
     with connect() as db:
-        remove_plan(db, plan_id)
+        remove_plan(db, user["id"], plan_id)
         return {"deleted": plan_id}
 
 
 @app.get("/api/tools/{tool}/subscription")
-def get_subscription(tool: Tool):
+def get_subscription(tool: Tool, user: Me):
     # 公网网关只放行这一条订阅路径，所以档位与历史对比也从这里返回。
     with connect() as db:
         db.execute("begin")
-        return subscription_view(db, tool, datetime.now(UTC))
+        return subscription_view(db, user["id"], tool, datetime.now(UTC))
 
 
 @app.post("/api/tools/{tool}/subscription")
-def set_subscription(tool: Tool, change: SubscriptionUpdate):
+def set_subscription(tool: Tool, change: SubscriptionUpdate, user: Me):
     if change.day is not None and tool in METERED:
         raise HTTPException(400, "按量计费的工具没有订阅刷新日")
+    uid = user["id"]
     with connect() as db:
         db.execute("begin immediate")
         if change.delete_plan is not None:
-            remove_plan(db, change.delete_plan, tool)
+            remove_plan(db, uid, change.delete_plan, tool)
         if change.plan is not None:
-            add_plan(db, tool, change.plan)
+            add_plan(db, uid, tool, change.plan)
         if change.day is not None:
-            save_billing_day(db, tool, change.day)
-        return subscription_view(db, tool, datetime.now(UTC))
+            save_billing_day(db, uid, tool, change.day)
+        return subscription_view(db, uid, tool, datetime.now(UTC))
 
 
 @app.get("/api/tools/{tool}/history")
-def history(tool: Tool):
+def history(tool: Tool, user: Me):
     with connect() as db:
         db.execute("begin")
-        return subscription_view(db, tool, datetime.now(UTC))
+        return subscription_view(db, user["id"], tool, datetime.now(UTC))
 
 
 @app.get("/api/compare/subscriptions")
-def compare_subscriptions():
+def compare_subscriptions(user: Me):
     with connect() as db:
         db.execute("begin")
         now = datetime.now(UTC)
         return {
             "baseline_fee": plans.BASELINE_FEE,
-            "tools": [subscription_view(db, t, now)["compare"] for t in POOLS],
+            "tools": [
+                subscription_view(db, user["id"], t, now)["compare"] for t in POOLS
+            ],
         }
 
 
@@ -770,16 +1132,16 @@ def subscription_bounds(now, day):
     return boundary(offset), boundary(offset + 1)
 
 
-def recorded_windows(db, tool, pool, label, hours, start, now):
+def recorded_windows(db, uid, tool, pool, label, hours, start, now):
     # Select the most recent observation per reset across machines. OAuth
     # timestamps can jitter around the exact same second on successive polls.
     rows = db.execute(
         f"""select recorded_at, window_{label}_resets_at as reset,
         window_{label}_used_pct as pct from quota_snapshots
-        where tool=? and quota_group=? and recorded_at<=?
+        where user_id=? and tool=? and quota_group=? and recorded_at<=?
           and window_{label}_resets_at>? and window_{label}_used_pct is not null
         order by reset desc,recorded_at desc""",
-        (tool, pool, iso(now), iso(start)),
+        (uid, tool, pool, iso(now), iso(start)),
     )
     distinct = []
     for row in rows:
@@ -808,10 +1170,11 @@ def recorded_windows(db, tool, pool, label, hours, start, now):
         if high < low:
             continue
         cost, missing, count = db.execute(
-            "select coalesce(sum(cost_usd),0),count(*)-count(cost_usd),count(*) from usage_events where tool=? and timestamp>=? and "
+            "select coalesce(sum(cost_usd),0),count(*)-count(cost_usd),count(*) from usage_events"
+            " where user_id=? and tool=? and timestamp>=? and "
             + condition
             + pool_filter(pool),
-            (tool, iso(low), iso(high)),
+            (uid, tool, iso(low), iso(high)),
         ).fetchone()
         pct = q["pct"]
         records.append(
@@ -844,8 +1207,8 @@ def recorded_windows(db, tool, pool, label, hours, start, now):
     }
 
 
-def subscription_usage(db, tool, now):
-    day = billing_day(db, tool)
+def subscription_usage(db, uid, tool, now):
+    day = billing_day(db, uid, tool)
     start, end = subscription_bounds(now, day)
     total = empty()
     tiers = {}
@@ -854,8 +1217,9 @@ def subscription_usage(db, tool, now):
     )
     groups = []
     for e in db.execute(
-        "select * from usage_events where tool=? and timestamp between ? and ? order by timestamp",
-        (tool, iso(start), iso(now)),
+        "select * from usage_events where user_id=? and tool=? and timestamp between ? and ?"
+        " order by timestamp",
+        (uid, tool, iso(start), iso(now)),
     ):
         add(total, e)
         if tool == "deepseek_harness":
@@ -866,17 +1230,18 @@ def subscription_usage(db, tool, now):
     if tool != "deepseek_harness":
         for pool in pools:
             value, missing = db.execute(
-                "select coalesce(sum(cost_usd),0),count(*)-count(cost_usd) from usage_events where tool=? and timestamp between ? and ?"
+                "select coalesce(sum(cost_usd),0),count(*)-count(cost_usd) from usage_events"
+                " where user_id=? and tool=? and timestamp between ? and ?"
                 + pool_filter(pool),
-                (tool, iso(start), iso(now)),
+                (uid, tool, iso(start), iso(now)),
             ).fetchone()
             groups.append(
                 {
                     "name": pool,
                     "cost_usd": value,
                     "unpriced": missing,
-                    "5h": recorded_windows(db, tool, pool, "5h", 5, start, now),
-                    "7d": recorded_windows(db, tool, pool, "7d", 168, start, now),
+                    "5h": recorded_windows(db, uid, tool, pool, "5h", 5, start, now),
+                    "7d": recorded_windows(db, uid, tool, pool, "7d", 168, start, now),
                 }
             )
     return {
@@ -891,30 +1256,30 @@ def subscription_usage(db, tool, now):
     }
 
 
-def period_sum(db, tool, start, high, inclusive, pool=""):
+def period_sum(db, uid, tool, start, high, inclusive, pool=""):
     cmp = "<=" if inclusive else "<"
     return db.execute(
         "select count(*),coalesce(sum(cost_usd),0),count(*)-count(cost_usd),"
         "coalesce(sum(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens),0)"
-        f" from usage_events where tool=? and timestamp>=? and timestamp{cmp}?"
+        f" from usage_events where user_id=? and tool=? and timestamp>=? and timestamp{cmp}?"
         + pool_filter(pool),
-        (tool, iso(start), iso(high)),
+        (uid, tool, iso(start), iso(high)),
     ).fetchone()
 
 
-def quota_rows(db, tool, pool, label):
+def quota_rows(db, uid, tool, pool, label):
     return [
         (datetime.fromisoformat(t), datetime.fromisoformat(r), float(p))
         for t, r, p in db.execute(
             f"""select recorded_at, window_{label}_resets_at, window_{label}_used_pct
-            from quota_snapshots where tool=? and quota_group=?
+            from quota_snapshots where user_id=? and tool=? and quota_group=?
               and window_{label}_resets_at is not null and window_{label}_used_pct is not null""",
-            (tool, pool),
+            (uid, tool, pool),
         )
     ]
 
 
-def usage_between(db, tool, pool):
+def usage_between(db, uid, tool, pool):
     """返回 cost(a, b, closed)：a 之后（closed 时含 a）到 b 为止的已定价费用与覆盖率。"""
     tokens = "input_tokens+output_tokens+cache_read_tokens+cache_write_tokens"
 
@@ -923,9 +1288,9 @@ def usage_between(db, tool, pool):
             "select coalesce(sum(cost_usd),0),count(*)-count(cost_usd),count(*),"
             f"coalesce(sum({tokens}),0),"
             f"coalesce(sum(case when cost_usd is null then 0 else {tokens} end),0)"
-            f" from usage_events where tool=? and timestamp{'>=' if closed else '>'}? and timestamp<=?"
+            f" from usage_events where user_id=? and tool=? and timestamp{'>=' if closed else '>'}? and timestamp<=?"
             + pool_filter(pool),
-            (tool, iso(a), iso(b)),
+            (uid, tool, iso(a), iso(b)),
         ).fetchone()
         ratio = priced / total if total else (0.0 if unpriced else 1.0)
         return {
@@ -938,11 +1303,11 @@ def usage_between(db, tool, pool):
     return cost
 
 
-def quota_windows(db, tool, pool, label, book, now, since):
+def quota_windows(db, uid, tool, pool, label, book, now, since):
     """全部历史额度窗口（按实际结束时刻升序），已推算满额、归一化并标记异常。"""
-    cost = usage_between(db, tool, pool)
+    cost = usage_between(db, uid, tool, pool)
     found = plans.detect_resets(
-        plans.cluster_windows(quota_rows(db, tool, pool, label), label)
+        plans.cluster_windows(quota_rows(db, uid, tool, pool, label), label)
     )
     out = []
     for w in found:
@@ -1023,16 +1388,18 @@ def granular(quota):
     return groups
 
 
-def history_month(db, tool, book, start, end, now, quota):
+def history_month(db, uid, tool, book, start, end, now, quota):
     current = end > now
     high = now if current else end
     first, stop = start.date(), end.date()
-    events, cost, missing, tokens = period_sum(db, tool, start, high, current)
+    events, cost, missing, tokens = period_sum(db, uid, tool, start, high, current)
     plan, assumed = plans.plan_for(book, first)
     fee = plans.effective_fee(book, first, stop)
     groups = []
     for pool in POOLS[tool]:
-        _, pool_cost, pool_missing, _ = period_sum(db, tool, start, high, current, pool)
+        _, pool_cost, pool_missing, _ = period_sum(
+            db, uid, tool, start, high, current, pool
+        )
         group = {"name": pool, "cost_usd": pool_cost, "unpriced": pool_missing}
         for label in ("5h", "7d"):
             # 窗口按实际结束时刻归入订阅月，跨月窗口完整保留
@@ -1064,26 +1431,28 @@ def history_month(db, tool, book, start, end, now, quota):
     }
 
 
-def subscription_history(db, tool, now, book=None):
+def subscription_history(db, uid, tool, now, book=None):
     """按当前刷新日回溯全部订阅月（时间升序），只保留有用量或额度快照的月份与当前月。
 
     返回 (months, quota)，quota[额度池][5h|7d] 为全部历史额度窗口。
     """
-    day = billing_day(db, tool)
-    book = plan_rows(db, tool) if book is None else book
+    day = billing_day(db, uid, tool)
+    book = plan_rows(db, uid, tool) if book is None else book
     first_event = db.execute(
-        "select min(timestamp) from usage_events where tool=?", (tool,)
+        "select min(timestamp) from usage_events where user_id=? and tool=?",
+        (uid, tool),
     ).fetchone()[0]
     stamps = [
         first_event,
         db.execute(
-            "select min(recorded_at) from quota_snapshots where tool=?", (tool,)
+            "select min(recorded_at) from quota_snapshots where user_id=? and tool=?",
+            (uid, tool),
         ).fetchone()[0],
     ]
     since = datetime.fromisoformat(first_event) if first_event else None
     quota = {
         pool: {
-            label: quota_windows(db, tool, pool, label, book, now, since)
+            label: quota_windows(db, uid, tool, pool, label, book, now, since)
             for label in ("5h", "7d")
         }
         for pool in POOLS[tool]
@@ -1097,14 +1466,15 @@ def subscription_history(db, tool, now, book=None):
         high = now if current else end
         cmp = "<=" if current else "<"
         has_data = (
-            period_sum(db, tool, start, high, current)[0]
+            period_sum(db, uid, tool, start, high, current)[0]
             or db.execute(
-                f"select 1 from quota_snapshots where tool=? and recorded_at>=? and recorded_at{cmp}? limit 1",
-                (tool, iso(start), iso(high)),
+                "select 1 from quota_snapshots where user_id=? and tool=? and recorded_at>=?"
+                f" and recorded_at{cmp}? limit 1",
+                (uid, tool, iso(start), iso(high)),
             ).fetchone()
         )
         if has_data or current:
-            months.append(history_month(db, tool, book, start, end, now, quota))
+            months.append(history_month(db, uid, tool, book, start, end, now, quota))
         if current:
             break
         cursor = end
@@ -1174,13 +1544,13 @@ def compare_row(tool, months, book, now, quota):
     }
 
 
-def subscription_view(db, tool, now):
-    book = plan_rows(db, tool)
-    months, quota = subscription_history(db, tool, now, book)
+def subscription_view(db, uid, tool, now):
+    book = plan_rows(db, uid, tool)
+    months, quota = subscription_history(db, uid, tool, now, book)
     plan, _ = plans.plan_for(book, now.astimezone(TZ).date())
     return {
         "tool": tool,
-        "day": billing_day(db, tool),
+        "day": billing_day(db, uid, tool),
         "metered": tool in METERED,
         "plans": book[::-1],
         "current_plan": plan,
@@ -1194,7 +1564,7 @@ def subscription_view(db, tool, now):
     }
 
 
-def tool_usage(db, tool, machine_id, now):
+def tool_usage(db, uid, tool, machine_id, now):
     today = now.astimezone(TZ).date()
     monday = today - timedelta(days=today.weekday())
     result = {
@@ -1209,7 +1579,7 @@ def tool_usage(db, tool, machine_id, now):
         "week_start": monday.isoformat(),
         "week_end": (monday + timedelta(days=6)).isoformat(),
     }
-    where, args = filters(tool, machine_id, "")
+    where, args = filters(uid, tool, machine_id, "")
     speed = SpeedAcc()
     for e in db.execute(
         "select * from usage_events" + where + " order by timestamp", args
@@ -1231,28 +1601,29 @@ def tool_usage(db, tool, machine_id, now):
         today=result["daily"].get(result["date"], empty()),
         week=result["weekly"].get(result["week_start"], empty()),
         month=result["monthly"].get(result["date"][:7], empty()),
-        subscription=subscription_usage(db, tool, now),
-        quotas=windows(db, now, (tool,)) if tool != "deepseek_harness" else {},
-        refresh_at=refresh_time(db) + 300,
+        subscription=subscription_usage(db, uid, tool, now),
+        quotas=windows(db, uid, now, (tool,)) if tool != "deepseek_harness" else {},
+        refresh_at=refresh_time(db, uid) + 300,
         server_time=iso(now),
-        nodes=node_list(db, now),
+        nodes=node_list(db, uid, now),
         speed=speed.result(),
     )
     return result
 
 
 @app.get("/api/tools/{tool}/detail")
-def detail(tool: Tool, machine_id: str = ""):
+def detail(tool: Tool, user: Me, machine_id: str = ""):
     with connect() as db:
         db.execute("begin")
-        return tool_usage(db, tool, machine_id, datetime.now(UTC))
+        return tool_usage(db, user["id"], tool, machine_id, datetime.now(UTC))
 
 
 @app.get("/api/summary")
-def summary(tool: str = "", machine_id: str = "", model: str = ""):
+def summary(user: Me, tool: str = "", machine_id: str = "", model: str = ""):
+    uid = user["id"]
     now = datetime.now(UTC)
     day = now.astimezone(TZ).date().isoformat()
-    where, args = filters(tool, machine_id, model)
+    where, args = filters(uid, tool, machine_id, model)
     result = {
         "timezone": str(TZ),
         "date": day,
@@ -1285,28 +1656,33 @@ def summary(tool: str = "", machine_id: str = "", model: str = ""):
         result.update(
             today=result["daily"].get(day, empty()),
             month=result["monthly"].get(day[:7], empty()),
-            quotas=windows(db, now),
-            refresh_at=refresh_time(db) + 300,
+            quotas=windows(db, uid, now),
+            refresh_at=refresh_time(db, uid) + 300,
         )
         start = now.astimezone(TZ).replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
         )
         for r in db.execute(
-            "select tool,sum(cost_usd),count(*)-count(cost_usd) from usage_events where timestamp between ? and ? group by tool",
-            (iso(start), iso(now)),
+            "select tool,sum(cost_usd),count(*)-count(cost_usd) from usage_events"
+            " where user_id=? and timestamp between ? and ? group by tool",
+            (uid, iso(start), iso(now)),
         ):
             result["quota_month"][r[0]] = {"cost_usd": r[1] or 0, "unpriced": r[2]}
         result.update(
-            nodes=node_list(db, now), server_time=iso(now), speed=speed.result()
+            nodes=node_list(db, uid, now), server_time=iso(now), speed=speed.result()
         )
     return result
 
 
 @app.get("/api/sessions")
 def sessions(
-    tool: str = "", machine_id: str = "", model: str = "", session_id: str = ""
+    user: Me,
+    tool: str = "",
+    machine_id: str = "",
+    model: str = "",
+    session_id: str = "",
 ):
-    where, args = filters(tool, machine_id, model, session_id)
+    where, args = filters(user["id"], tool, machine_id, model, session_id)
     with connect() as db:
         rows = db.execute(
             "select * from usage_events" + where + " order by timestamp desc", args
@@ -1342,423 +1718,504 @@ def sessions(
         return list(groups.values())
 
 
-# ───────────── 联机排行榜 ─────────────
-# 只交换脱敏后的自然月汇总（见 leaderboard.py）。房主模式下 /api/leaderboard/sync 用房间密钥鉴权，
-# 接收成员推送并返回整个房间；加入模式下本机定时把自己的汇总推送到好友的 Hub。
+# ───────────── 登录、注册与会话 ─────────────
 
-LB_RATE = (30, 60.0)  # 每个来源 60 秒内最多 30 次同步请求（含鉴权失败）
-LB_RESPONSE_MAX = 512 * 1024
-_lb_hits: dict[str, deque] = {}
-LB_SYNC_ERRORS = {
-    401: "房间密钥不正确",
-    403: "房间已满，或对方拒绝了这名成员",
-    404: "对方没有开启房间，或房间地址不对",
-    409: "成员标识与房主冲突",
-    413: "同步数据过大",
-    415: "对方 Hub 拒绝了请求格式",
-    422: "对方 Hub 拒绝了同步数据（版本可能不一致）",
-    429: "同步过于频繁，请稍后再试",
-}
-LB_ROW = "peer_id,month,display_name,is_self,total_cost_usd,total_tokens,by_tool_json,monthly_fee_usd,roi,updated_at"
+LOGIN_LIMIT = (20, 300.0)  # 每个来源 5 分钟内最多 20 次登录请求
+LOGIN_FAILS = (10, 900.0)  # 每个用户名 15 分钟内最多 10 次失败
+REGISTER_LIMIT = (10, 3600.0)  # 每个来源 1 小时内最多 10 次注册请求
+
+
+def issue_session(db, uid, now):
+    token = accounts.new_session_token()
+    db.execute("delete from user_sessions where expires_at<=?", (iso(now),))
+    db.execute(
+        "insert into user_sessions(session_token_hash,user_id,expires_at,created_at) values(?,?,?,?)",
+        (
+            accounts.token_digest(token),
+            uid,
+            iso(now + timedelta(days=accounts.SESSION_DAYS)),
+            iso(now),
+        ),
+    )
+    return token
+
+
+def secure_request(req):
+    return (
+        req.headers.get("x-forwarded-proto", "").lower() == "https"
+        or req.url.scheme == "https"
+    )
+
+
+def set_session_cookie(response, req, token):
+    response.set_cookie(
+        accounts.SESSION_COOKIE,
+        token,
+        max_age=accounts.SESSION_DAYS * 86400,
+        path=accounts.cookie_path(req.headers.get("x-forwarded-prefix", "")),
+        httponly=True,
+        samesite="lax",
+        secure=secure_request(req),
+    )
+
+
+def clear_session_cookie(response, req):
+    response.delete_cookie(
+        accounts.SESSION_COOKIE,
+        path=accounts.cookie_path(req.headers.get("x-forwarded-prefix", "")),
+        httponly=True,
+        samesite="lax",
+        secure=secure_request(req),
+    )
+
+
+def get_user(db, uid):
+    row = db.execute(f"select {USER_COLUMNS} from users where id=?", (uid,)).fetchone()
+    return user_dict(row) if row else None
+
+
+@app.post("/api/auth/login")
+def login(body: accounts.LoginIn, req: Request, response: Response):
+    if not rate_ok("login", client_source(req), *LOGIN_LIMIT):
+        raise HTTPException(429, "登录尝试过于频繁，请稍后再试")
+    name = body.username.casefold()
+    if recent_hits("login-fail", name, LOGIN_FAILS[1]) >= LOGIN_FAILS[0]:
+        raise HTTPException(429, "失败次数过多，请 15 分钟后再试")
+    with connect() as db:
+        row = db.execute(
+            "select id,password_hash from users where username=?", (body.username,)
+        ).fetchone()
+    # 用户名不存在时也做一次同样耗时的校验，不泄露用户名是否存在
+    ok = accounts.verify_password(
+        body.password, row["password_hash"] if row else accounts.dummy_hash()
+    )
+    if not (row and ok):
+        rate_ok("login-fail", name, LOGIN_FAILS[0], LOGIN_FAILS[1])
+        raise HTTPException(401, "用户名或密码错误")
+    _hits.pop(f"login-fail|{name}", None)
+    now = datetime.now(UTC)
+    with connect() as db:
+        token = issue_session(db, row["id"], now)
+        user = get_user(db, row["id"])
+    set_session_cookie(response, req, token)
+    return {"user": user}
+
+
+@app.post("/api/auth/logout")
+def logout(req: Request, response: Response):
+    cookie = req.cookies.get(accounts.SESSION_COOKIE, "")
+    if cookie:
+        with connect() as db:
+            db.execute(
+                "delete from user_sessions where session_token_hash=?",
+                (accounts.token_digest(cookie),),
+            )
+    clear_session_cookie(response, req)
+    return {"ok": True}
+
+
+@app.post("/api/auth/register")
+def register(body: accounts.RegisterIn, req: Request, response: Response):
+    if not rate_ok("register", client_source(req), *REGISTER_LIMIT):
+        raise HTTPException(429, "注册请求过于频繁，请稍后再试")
+    password_hash = accounts.hash_password(body.password)
+    now = datetime.now(UTC)
+    with connect() as db:
+        db.execute("begin immediate")
+        invite = db.execute(
+            "select used_by,expires_at from invite_codes where code=?",
+            (body.invite_code,),
+        ).fetchone()
+        if (
+            invite is None
+            or invite["used_by"] is not None
+            or (invite["expires_at"] and invite["expires_at"] <= iso(now))
+        ):
+            raise HTTPException(400, "邀请码无效、已被使用或已过期")
+        if db.execute(
+            "select 1 from users where username=?", (body.username,)
+        ).fetchone():
+            raise HTTPException(409, "这个用户名已被占用")
+        uid = db.execute(
+            "insert into users(username,display_name,password_hash,role,ingest_token,show_in_leaderboard,share_roi,created_at)"
+            " values(?,?,?,'user',?,1,1,?)",
+            (
+                body.username,
+                body.display_name or body.username,
+                password_hash,
+                accounts.new_ingest_token(),
+                iso(now),
+            ),
+        ).lastrowid
+        db.execute(
+            "update invite_codes set used_by=?,used_at=? where code=? and used_by is null",
+            (uid, iso(now), body.invite_code),
+        )
+        seed_plans(db, uid, now)
+        token = issue_session(db, uid, now)
+        user = get_user(db, uid)
+    set_session_cookie(response, req, token)
+    return {"user": user}
+
+
+@app.get("/api/auth/me")
+def whoami(user: Me, req: Request):
+    initial = user["role"] == "admin" and admin_password_file().exists()
+    return {"user": user, "via": req.state.via, "initial_password": initial}
+
+
+# ───────────── 个人中心 ─────────────
+
+
+@app.post("/api/account/profile")
+def update_profile(change: accounts.ProfileIn, user: Me):
+    fields = {
+        k: v
+        for k, v in (
+            ("display_name", change.display_name),
+            ("show_in_leaderboard", change.show_in_leaderboard),
+            ("share_roi", change.share_roi),
+        )
+        if v is not None
+    }
+    with connect() as db:
+        if fields:
+            db.execute(
+                f"update users set {', '.join(k + '=?' for k in fields)} where id=?",
+                (
+                    *(int(v) if isinstance(v, bool) else v for v in fields.values()),
+                    user["id"],
+                ),
+            )
+        return {"user": get_user(db, user["id"])}
+
+
+@app.post("/api/account/password")
+def change_password(change: accounts.PasswordIn, user: Me, req: Request):
+    with connect() as db:
+        row = db.execute(
+            "select password_hash from users where id=?", (user["id"],)
+        ).fetchone()
+    if not accounts.verify_password(change.current_password, row["password_hash"]):
+        raise HTTPException(400, "当前密码不正确")
+    password_hash = accounts.hash_password(change.new_password)
+    keep = accounts.token_digest(req.cookies.get(accounts.SESSION_COOKIE, ""))
+    with connect() as db:
+        db.execute(
+            "update users set password_hash=? where id=?", (password_hash, user["id"])
+        )
+        # 其他设备上的登录全部失效，只保留当前会话
+        db.execute(
+            "delete from user_sessions where user_id=? and session_token_hash<>?",
+            (user["id"], keep),
+        )
+    if user["role"] == "admin":
+        admin_password_file().unlink(missing_ok=True)
+    return {"ok": True}
+
+
+@app.get("/api/account/token")
+def ingest_token(user: Me):
+    with connect() as db:
+        row = db.execute(
+            "select ingest_token from users where id=?", (user["id"],)
+        ).fetchone()
+    return {"token": row["ingest_token"]}
+
+
+@app.post("/api/account/token")
+def reset_ingest_token(user: Me):
+    token = accounts.new_ingest_token()
+    with connect() as db:
+        db.execute("update users set ingest_token=? where id=?", (token, user["id"]))
+    return {"token": token}
+
+
+# ───────────── 管理员：用户与邀请码 ─────────────
+
+
+@app.get("/api/admin/users")
+def list_users(_: AdminMe):
+    with connect() as db:
+        db.execute("begin")
+        events = {
+            r[0]: (r[1], r[2])
+            for r in db.execute(
+                "select user_id,count(*),max(timestamp) from usage_events group by user_id"
+            )
+        }
+        seen = {
+            r[0]: (r[1], r[2])
+            for r in db.execute(
+                "select user_id,count(*),max(last_seen_at) from agent_heartbeats group by user_id"
+            )
+        }
+        users = []
+        for r in db.execute(f"select {USER_COLUMNS} from users order by id"):
+            u = user_dict(r)
+            u["events"], u["last_event_at"] = events.get(u["id"], (0, None))
+            u["nodes"], u["last_seen_at"] = seen.get(u["id"], (0, None))
+            users.append(u)
+        return {"users": users}
+
+
+def invite_rows(db, now):
+    out = []
+    for r in db.execute(
+        "select i.code,i.created_at,i.expires_at,i.used_at,u.username as used_by,c.username as created_by"
+        " from invite_codes i left join users u on u.id=i.used_by left join users c on c.id=i.created_by"
+        " order by i.created_at desc limit 200"
+    ):
+        d = dict(r)
+        d["status"] = (
+            "used"
+            if d["used_by"]
+            else (
+                "expired" if d["expires_at"] and d["expires_at"] <= iso(now) else "open"
+            )
+        )
+        out.append(d)
+    return out
+
+
+@app.get("/api/admin/invites")
+def list_invites(_: AdminMe):
+    with connect() as db:
+        return {"invites": invite_rows(db, datetime.now(UTC))}
+
+
+@app.post("/api/admin/invites")
+def create_invite(body: accounts.InviteIn, me: AdminMe):
+    now = datetime.now(UTC)
+    expires = (
+        iso(now + timedelta(days=body.expires_days)) if body.expires_days else None
+    )
+    with connect() as db:
+        while True:
+            code = accounts.new_invite_code()
+            try:
+                db.execute(
+                    "insert into invite_codes(code,created_by,expires_at,created_at) values(?,?,?,?)",
+                    (code, me["id"], expires, iso(now)),
+                )
+                break
+            except sqlite3.IntegrityError:
+                continue
+        return {"code": code, "expires_at": expires, "invites": invite_rows(db, now)}
+
+
+@app.delete("/api/admin/invites/{code}")
+def revoke_invite(
+    code: Annotated[str, StringConstraints(pattern=accounts.INVITE_PATTERN)],
+    _: AdminMe,
+):
+    with connect() as db:
+        row = db.execute(
+            "select used_by from invite_codes where code=?", (code,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "邀请码不存在")
+        if row["used_by"] is not None:
+            raise HTTPException(409, "邀请码已被使用，不能作废")
+        db.execute("delete from invite_codes where code=?", (code,))
+        return {"revoked": code, "invites": invite_rows(db, datetime.now(UTC))}
+
+
+# ───────────── 站内排行榜 ─────────────
+# 汇总本站所有开启「上榜」的用户在某个自然月（Hub 时区）的用量。只返回脱敏的月度数值：昵称、
+# 等效美金、Token、各工具美金与 Token、回本倍数（本人开启公开时）与最后活跃时间，不含任何明细。
+# 管理员可以开启「好友免登录观看链接」：凭观看密钥（请求头 X-Room-Token）只读查看同一份榜单。
+
+PUBLIC_LIMIT = (30, 60.0)  # 免登录榜单：每个来源 60 秒内最多 30 次（含密钥错误）
 LB_TOOL = Literal["all", "codex", "claude_code", "deepseek_harness", "antigravity"]
+TOKENS_SQL = "+".join(pricing.TOKENS)
 
 
 def lb_config(db):
-    row = db.execute("select * from leaderboard_config where id=1").fetchone()
+    row = db.execute(
+        "select enabled,room_token,peer_id from leaderboard_config where id=1"
+    ).fetchone()
     if row is None:
-        pid = lb.new_peer_id()
         db.execute(
-            "insert or ignore into leaderboard_config(id,peer_id,display_name,sync_interval_sec,updated_at) values(1,?,?,?,?)",
-            (pid, lb.default_name(pid), lb.DEFAULT_INTERVAL, iso(datetime.now(UTC))),
+            "insert or ignore into leaderboard_config(id,peer_id,display_name,updated_at) values(1,?,?,?)",
+            (secrets.token_urlsafe(12), "站内排行榜", iso(datetime.now(UTC))),
         )
-        row = db.execute("select * from leaderboard_config where id=1").fetchone()
-    c = dict(row)
-    c.pop("id")
-    for k in ("enabled", "share_roi"):
-        c[k] = bool(c[k])
-    if c["last_sync_ok"] is not None:
-        c["last_sync_ok"] = bool(c["last_sync_ok"])
-    return c
+        row = db.execute(
+            "select enabled,room_token,peer_id from leaderboard_config where id=1"
+        ).fetchone()
+    return {
+        "enabled": bool(row["enabled"]),
+        "token": row["room_token"],
+        "salt": row["peer_id"],
+    }
 
 
 def lb_current(now):
     return lb.month_of(now.astimezone(TZ).date())
 
 
-def lb_upsert(db, e, is_self):
-    db.execute(
-        f"insert into leaderboard_entries({LB_ROW}) values(?,?,?,?,?,?,?,?,?,?) "
-        "on conflict(peer_id,month) do update set display_name=excluded.display_name,is_self=excluded.is_self,"
-        "total_cost_usd=excluded.total_cost_usd,total_tokens=excluded.total_tokens,by_tool_json=excluded.by_tool_json,"
-        "monthly_fee_usd=excluded.monthly_fee_usd,roi=excluded.roi,updated_at=excluded.updated_at",
-        (
-            e["peer_id"],
-            e["month"],
-            e["display_name"],
-            int(is_self),
-            e["total_cost_usd"],
-            e["total_tokens"],
-            json.dumps(e["by_tool"], separators=(",", ":"), sort_keys=True),
-            e["monthly_fee_usd"],
-            e["roi"],
-            e["updated_at"],
-        ),
-    )
+def lb_key(salt, uid):
+    """榜单里的成员 key：不可逆的短哈希，前端只用它做列表 key 与高亮「我」。"""
+    return hashlib.sha256(f"{salt}:{uid}".encode()).hexdigest()[:12]
 
 
-def lb_entry(r):
-    return {
-        "peer_id": r["peer_id"],
-        "display_name": r["display_name"],
-        "month": r["month"],
-        "is_self": bool(r["is_self"]),
-        "total_cost_usd": r["total_cost_usd"],
-        "total_tokens": r["total_tokens"],
-        "by_tool": json.loads(r["by_tool_json"]),
-        "monthly_fee_usd": r["monthly_fee_usd"],
-        "roi": r["roi"],
-        "updated_at": r["updated_at"],
-    }
-
-
-def lb_rows(db, months):
-    marks = ",".join("?" * len(months))
-    return [
-        lb_entry(r)
-        for r in db.execute(
-            f"select {LB_ROW} from leaderboard_entries where month in ({marks}) order by month,peer_id",
-            list(months),
+def lb_members(db, salt, month, now, viewer=None):
+    """某月榜单的全部条目：开启上榜且当月有用量的用户，外加开启上榜的查看者本人。"""
+    start = lb.month_start(month, TZ)
+    end = lb.month_start(lb.shift(month, 1), TZ)
+    usage, active = {}, {}
+    for uid, tool, cost, tokens, last in db.execute(
+        f"select user_id,tool,coalesce(sum(cost_usd),0),coalesce(sum({TOKENS_SQL}),0),max(timestamp)"
+        " from usage_events where timestamp>=? and timestamp<? group by user_id,tool",
+        (iso(start), iso(end)),
+    ):
+        usage.setdefault(uid, {})[tool] = (cost, tokens)
+        active[uid] = max(active.get(uid) or "", last or "") or None
+    synced = dict(
+        db.execute(
+            "select user_id,max(last_seen_at) from agent_heartbeats group by user_id"
         )
-    ]
-
-
-def lb_self(db, cfg, months, now):
-    """按本机数据重算自己在这些自然月的汇总并写入榜单。"""
-    out = lb_self_entries(db, cfg, months, now)
-    for e in out:
-        lb_upsert(db, e, True)
-    return out
-
-
-def lb_self_entries(db, cfg, months, now):
-    """按本机数据计算自己在这些自然月的汇总（只读，不写库）。"""
-    cols = "+".join(pricing.TOKENS)
-    out = []
-    for month in months:
-        start = lb.month_start(month, TZ)
-        end = lb.month_start(lb.shift(month, 1), TZ)
-        usage = {
-            r[0]: (r[1], r[2])
-            for r in db.execute(
-                f"select tool,coalesce(sum(cost_usd),0),coalesce(sum({cols}),0) from usage_events "
-                "where timestamp>=? and timestamp<? group by tool",
-                (iso(start), iso(end)),
-            )
-        }
+    )
+    rows = []
+    for u in db.execute(
+        "select id,display_name,share_roi from users where show_in_leaderboard=1 order by id"
+    ).fetchall():
+        uid = u["id"]
+        if uid not in usage and uid != viewer:
+            continue
+        mine = usage.get(uid, {})
         fees = {
-            t: plans.effective_fee(plan_rows(db, t), start.date(), end.date())
-            for t in usage
+            t: plans.effective_fee(plan_rows(db, uid, t), start.date(), end.date())
+            for t in mine
         }
         e = lb.build_entry(
-            cfg["peer_id"],
-            cfg["display_name"],
+            lb_key(salt, uid),
+            u["display_name"],
             month,
-            usage,
+            mine,
             fees,
-            cfg["share_roi"],
+            bool(u["share_roi"]),
             now,
         )
-        out.append(e)
-    return out
+        e["updated_at"] = synced.get(uid)
+        e["last_active_at"] = active.get(uid)
+        rows.append(e)
+    return rows
 
 
 def lb_months(db, current):
-    first = db.execute("select min(timestamp) from usage_events").fetchone()[0]
+    first = db.execute(
+        "select min(e.timestamp) from usage_events e join users u on u.id=e.user_id"
+        " where u.show_in_leaderboard=1"
+    ).fetchone()[0]
     oldest = lb.shift(current, 1 - lb.HISTORY_MONTHS)
     start = (
         max(oldest, lb.month_of(datetime.fromisoformat(first).astimezone(TZ).date()))
         if first
         else current
     )
-    months, m = set(), current
+    months, m = [], current
     while m >= start:
-        months.add(m)
+        months.append(m)
         m = lb.shift(m, -1)
-    months |= {
-        r[0] for r in db.execute("select distinct month from leaderboard_entries")
-    }
-    return sorted(months, reverse=True)
+    return months
 
 
-def lb_view(db, month, sort, tool, now):
+LB_FIELDS = (
+    "display_name",
+    "month",
+    "total_cost_usd",
+    "total_tokens",
+    "by_tool",
+    "monthly_fee_usd",
+    "roi",
+    "updated_at",
+    "last_active_at",
+    "value",
+    "rank",
+    "gap_to_first",
+)
+
+
+def lb_out(e, me_key=None):
+    out = {"key": e["peer_id"], **{k: e.get(k) for k in LB_FIELDS}}
+    if me_key is not None:
+        out["is_me"] = e["peer_id"] == me_key
+        out["gap_to_self"] = e.get("gap_to_self")
+    return out
+
+
+def lb_view(db, viewer, month, sort, tool, now):
     cfg = lb_config(db)
     current = lb_current(now)
-    lb_self(db, cfg, sorted({month, current}), now)
-    rows = lb_rows(db, [month])
-    ranked, unranked = lb.rank(rows, sort, tool, cfg["peer_id"])
+    me_key = lb_key(cfg["salt"], viewer["id"])
+    rows = lb_members(db, cfg["salt"], month, now, viewer["id"])
+    ranked, unranked = lb.rank(rows, sort, tool, me_key)
+    admin = viewer["role"] == "admin"
     return {
-        "config": cfg,
         "month": month,
         "current_month": current,
         "months": lb_months(db, current),
         "sort": sort,
         "tool": tool,
         "members": len(rows),
-        "entries": ranked,
-        "unranked": unranked,
-        "limits": {
-            "max_body": lb.MAX_BODY,
-            "max_peers": lb.MAX_PEERS,
-            "push_months": lb.PUSH_MONTHS,
+        "entries": [lb_out(e, me_key) for e in ranked],
+        "unranked": [lb_out(e, me_key) for e in unranked],
+        "me": {
+            "display_name": viewer["display_name"],
+            "listed": viewer["show_in_leaderboard"],
+            "share_roi": viewer["share_roi"],
         },
-        "sync_path": lb.SYNC_PATH,
+        "board": {
+            "enabled": cfg["enabled"],
+            "token": cfg["token"] if admin and cfg["enabled"] else None,
+        }
+        if admin
+        else None,
         "server_time": iso(now),
         "timezone": str(TZ),
     }
 
 
-def lb_remove(db, cfg, peer_id):
-    if cfg["mode"] != "host":
-        raise HTTPException(409, "只有房主可以移除成员")
-    if peer_id == cfg["peer_id"]:
-        raise HTTPException(400, "不能移除自己")
-    n = db.execute(
-        "delete from leaderboard_entries where peer_id=? and is_self=0", (peer_id,)
-    ).rowcount
-    if not n:
-        raise HTTPException(404, "没有这名成员")
-    return n
-
-
 @app.get("/api/leaderboard")
 def get_leaderboard(
+    user: Me,
     month: Annotated[str, Query(pattern=lb.MONTH_PATTERN)] | None = None,
     sort: lb.Sort = "cost",
     tool: LB_TOOL = "all",
 ):
     now = datetime.now(UTC)
     with connect() as db:
-        db.execute("begin immediate")
-        return lb_view(db, month or lb_current(now), sort, tool, now)
+        db.execute("begin")
+        return lb_view(db, user, month or lb_current(now), sort, tool, now)
 
 
 @app.post("/api/leaderboard/config")
-def set_leaderboard(c: lb.ConfigIn):
+def set_board(c: lb.BoardConfigIn, me: AdminMe):
     now = datetime.now(UTC)
     with connect() as db:
         db.execute("begin immediate")
         cfg = lb_config(db)
-        if c.remove_peer is not None:
-            lb_remove(db, cfg, c.remove_peer)
-        new = dict(cfg)
-        for k in (
-            "enabled",
-            "mode",
-            "display_name",
-            "remote_hub_url",
-            "sync_interval_sec",
-            "share_roi",
-            "room_token",
-        ):
-            if getattr(c, k) is not None:
-                new[k] = getattr(c, k)
-        if c.regenerate_token or (
-            new["mode"] == "host" and new["enabled"] and not new["room_token"]
-        ):
-            new["room_token"] = lb.new_token()
-        if (
-            KEY
-            and new["room_token"]
-            and secrets.compare_digest(new["room_token"].encode(), KEY.encode())
-        ):
-            raise HTTPException(400, "房间密钥不能与 Hub 的 API_KEY 相同")
-        joining = new["mode"] == "client" and new["enabled"]
-        if joining and not (new["remote_hub_url"] and new["room_token"]):
-            raise HTTPException(400, "加入好友房间需要填写房间地址和房间密钥")
-        moved = new["mode"] != cfg["mode"] or (
-            new["mode"] == "client"
-            and (
-                new["remote_hub_url"] != cfg["remote_hub_url"]
-                or new["room_token"] != cfg["room_token"]
-            )
-        )
-        if moved:
-            # 换了房间：旧房间的成员记录不再有效
-            db.execute("delete from leaderboard_entries where is_self=0")
-            new.update(last_sync_at=None, last_sync_ok=None, last_sync_error=None)
+        enabled = cfg["enabled"] if c.enabled is None else c.enabled
+        token = cfg["token"]
+        if c.regenerate_token or (enabled and not token):
+            token = lb.new_token()
         db.execute(
-            "update leaderboard_config set enabled=?,mode=?,display_name=?,room_token=?,remote_hub_url=?,"
-            "sync_interval_sec=?,share_roi=?,last_sync_at=?,last_sync_ok=?,last_sync_error=?,updated_at=? where id=1",
-            (
-                int(new["enabled"]),
-                new["mode"],
-                new["display_name"],
-                new["room_token"],
-                new["remote_hub_url"],
-                new["sync_interval_sec"],
-                int(new["share_roi"]),
-                new["last_sync_at"],
-                new["last_sync_ok"],
-                new["last_sync_error"],
-                iso(now),
-            ),
+            "update leaderboard_config set enabled=?,room_token=?,updated_at=? where id=1",
+            (int(enabled), token, iso(now)),
         )
-        db.execute(
-            "update leaderboard_entries set display_name=? where is_self=1",
-            (new["display_name"],),
-        )
-    sync = None
-    if joining and (c.sync_now or moved or not cfg["enabled"]):
-        sync = lb_client_sync()
-    elif c.sync_now:
-        sync = {"ok": True, "error": None, "at": iso(now), "mode": new["mode"]}
-    with connect() as db:
-        db.execute("begin immediate")
-        return {**lb_view(db, lb_current(now), "cost", "all", now), "sync": sync}
+        return lb_view(db, me, lb_current(now), "cost", "all", now)
 
 
-@app.delete("/api/leaderboard/entries/{peer_id}")
-def delete_leaderboard_entry(
-    peer_id: Annotated[str, StringConstraints(pattern=lb.PEER_PATTERN)],
-):
-    with connect() as db:
-        db.execute("begin immediate")
-        return {"removed": lb_remove(db, lb_config(db), peer_id)}
-
-
-def lb_source(req):
-    return f"{req.client.host if req.client else ''}|{req.headers.get('x-real-ip', '')}"
-
-
-def lb_allow(key):
-    now = time.monotonic()
-    q = _lb_hits.setdefault(key, deque())
-    while q and now - q[0] > LB_RATE[1]:
-        q.popleft()
-    if len(q) >= LB_RATE[0]:
-        return False
-    q.append(now)
-    if len(_lb_hits) > 1000:
-        for k in [k for k, v in _lb_hits.items() if not v]:
-            _lb_hits.pop(k, None)
-    return True
-
-
-def lb_token(req):
-    token = req.headers.get("x-room-token", "")
-    auth = req.headers.get("authorization", "")
-    if not token and auth[:7].lower() == "bearer ":
-        token = auth[7:]
-    return token.strip()
-
-
-def lb_denied(token):
-    """房主模式下校验房间密钥；返回 (状态码, 说明) 或 None。"""
+def board_denied(token):
+    """免登录榜单：观看链接未开启 404，观看密钥缺失或错误 401。"""
     with connect() as db:
         cfg = lb_config(db)
-    if not (cfg["enabled"] and cfg["mode"] == "host" and cfg["room_token"]):
-        return 404, "房间未开启"
-    if not token or not secrets.compare_digest(
-        token.encode(), cfg["room_token"].encode()
-    ):
-        return 401, "房间密钥不正确"
+    if not (cfg["enabled"] and cfg["token"]):
+        return 404, "观看链接未开启"
+    if not token or not secrets.compare_digest(token.encode(), cfg["token"].encode()):
+        return 401, "观看密钥不正确"
     return None
-
-
-def lb_receive(token, sync):
-    now = datetime.now(UTC)
-    with connect() as db:
-        db.execute("begin immediate")
-        cfg = lb_config(db)
-        if not (
-            cfg["enabled"]
-            and cfg["mode"] == "host"
-            and secrets.compare_digest(token.encode(), cfg["room_token"].encode())
-        ):
-            raise HTTPException(401, "房间密钥不正确")
-        current = lb_current(now)
-        peer = sync.entries[0].peer_id
-        if peer == cfg["peer_id"]:
-            raise HTTPException(409, "成员标识与房主冲突")
-        months = sorted({e.month for e in sync.entries})
-        if not all(lb.accepts(m, current) for m in months):
-            raise HTTPException(422, "只接受最近 12 个月的汇总")
-        known = {
-            r[0] for r in db.execute("select distinct peer_id from leaderboard_entries")
-        }
-        if peer not in known and len(known | {cfg["peer_id"]}) >= lb.MAX_PEERS:
-            raise HTTPException(403, "房间已满")
-        for e in sync.entries:
-            row = e.model_dump(mode="json")
-            row["updated_at"] = iso(now)
-            lb_upsert(db, row, False)
-        lb_self(db, cfg, months, now)
-        entries = [lb.public(e) for e in lb_rows(db, months)]
-        return {
-            "ok": True,
-            "host": cfg["display_name"],
-            "months": months,
-            "entries": entries,
-            "server_time": iso(now),
-        }
-
-
-@app.post(lb.SYNC_PATH)
-async def leaderboard_sync(req: Request):
-    if not lb_allow(lb_source(req)):
-        return JSONResponse({"detail": "同步过于频繁，请稍后再试"}, 429)
-    length = req.headers.get("content-length", "")
-    if length and (not length.isdigit() or int(length) > lb.MAX_BODY):
-        return JSONResponse({"detail": "同步数据过大"}, 413)
-    token = lb_token(req)
-    denied = await asyncio.to_thread(lb_denied, token)
-    if denied:
-        return JSONResponse({"detail": denied[1]}, denied[0])
-    body = bytearray()
-    async for chunk in req.stream():
-        body += chunk
-        if len(body) > lb.MAX_BODY:
-            return JSONResponse({"detail": "同步数据过大"}, 413)
-    try:
-        sync = lb.parse_sync(json.loads(body))
-    except ValueError as ex:
-        errors = (
-            [{"loc": e["loc"], "msg": e["msg"]} for e in ex.errors()]
-            if isinstance(ex, ValidationError)
-            else "请求体不是有效的 JSON"
-        )
-        return JSONResponse({"detail": errors}, 422)
-    try:
-        return await asyncio.to_thread(lb_receive, token, sync)
-    except HTTPException as ex:
-        return JSONResponse({"detail": ex.detail}, ex.status_code)
-
-
-# ───────────── 访客只读榜单 ─────────────
-# 好友凭房间密钥（请求头 X-Room-Token）免登录查看当月榜单。只返回昵称、名次、月度美金 / Token、
-# 各工具构成、回本倍数与同步时间：不返回配置、房间密钥、月费、成员标识，也没有任何写入口。
-
-
-def lb_public_entry(e, salt):
-    return {
-        # 成员标识只在房间内部使用，对外换成不可逆的短哈希，仅作前端列表的稳定 key
-        "key": hashlib.sha256(f"{salt}:{e['peer_id']}".encode()).hexdigest()[:12],
-        "display_name": e["display_name"],
-        "is_host": bool(e["is_self"]),
-        "month": e["month"],
-        "total_cost_usd": e["total_cost_usd"],
-        "total_tokens": e["total_tokens"],
-        "by_tool": {
-            t: {"cost_usd": v["cost_usd"], "tokens": v["tokens"]}
-            for t, v in e["by_tool"].items()
-            if t in lb.TOOLS
-        },
-        "roi": e["roi"],
-        "updated_at": e["updated_at"],
-        "value": e["value"],
-        "rank": e["rank"],
-        "gap_to_first": e.get("gap_to_first"),
-    }
 
 
 def lb_public_view(month, sort, tool):
@@ -1768,21 +2225,17 @@ def lb_public_view(month, sort, tool):
         cfg = lb_config(db)
         current = lb_current(now)
         month = month or current
-        # 房主自己的汇总按本机数据实时计算，但不写库；其他成员用房间里保存的最近一次同步
-        rows = [e for e in lb_rows(db, [month]) if not e["is_self"]]
-        rows += [{**e, "is_self": True} for e in lb_self_entries(db, cfg, [month], now)]
+        rows = lb_members(db, cfg["salt"], month, now)
         ranked, unranked = lb.rank(rows, sort, tool)
-        salt = cfg["room_token"]
         return {
-            "host": cfg["display_name"],
             "month": month,
             "current_month": current,
             "months": lb_months(db, current),
             "sort": sort,
             "tool": tool,
             "members": len(rows),
-            "entries": [lb_public_entry(e, salt) for e in ranked],
-            "unranked": [lb_public_entry(e, salt) for e in unranked],
+            "entries": [lb_out(e) for e in ranked],
+            "unranked": [lb_out(e) for e in unranked],
             "server_time": iso(now),
         }
 
@@ -1794,149 +2247,95 @@ async def leaderboard_public(
     sort: lb.Sort = "cost",
     tool: LB_TOOL = "all",
 ):
-    # 与联机同步同级别的限流（独立计数），鉴权失败也计入，防止暴力猜测房间密钥
-    if not lb_allow("public|" + lb_source(req)):
-        return JSONResponse({"detail": "请求过于频繁，请稍后再试"}, 429)
-    denied = await asyncio.to_thread(
-        lb_denied, req.headers.get("x-room-token", "").strip()
+    # 鉴权失败也计入限流，防止暴力猜测观看密钥
+    if not rate_ok("public", client_source(req), *PUBLIC_LIMIT):
+        return reject(429, "请求过于频繁，请稍后再试")
+    fail = await asyncio.to_thread(
+        board_denied, req.headers.get("x-room-token", "").strip()
     )
-    if denied:
-        return JSONResponse({"detail": denied[1]}, denied[0])
+    if fail:
+        return reject(*fail)
     return await asyncio.to_thread(lb_public_view, month, sort, tool)
 
 
 @app.get("/board", include_in_schema=False)
 def board_page():
-    """访客只读榜单页：与主看板同一份前端，前端按路径进入只读模式；数据仍需房间密钥。"""
+    """免登录只读榜单页：与主界面同一份前端，按路径进入只读模式；数据仍需观看密钥。"""
     return FileResponse(
         ROOT / "static/index.html", headers={"Cache-Control": "no-store"}
     )
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+# ───────────── 命令行：找回密码与删除用户 ─────────────
 
 
-def room_post(url, token, body):
-    """向房主的 Hub 推送本机汇总；返回 (状态码, JSON 或 None)。不跟随重定向（登录页）。"""
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body, separators=(",", ":")).encode(),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + token,
-            "User-Agent": "kedu-leaderboard/1",
-        },
-    )
-    opener = urllib.request.build_opener(_NoRedirect)
-    try:
-        with opener.open(req, timeout=15) as r:
-            raw = r.read(LB_RESPONSE_MAX + 1)
-            if len(raw) > LB_RESPONSE_MAX:
-                raise ValueError("房间返回的数据过大")
-            return r.status, json.loads(raw)
-    except urllib.error.HTTPError as ex:
-        return ex.code, None
+def cli(argv):
+    """python hub.py passwd <用户名>：交互式重设密码；python hub.py delete-user <用户名> [--yes]：删除用户及其全部数据。"""
+    import getpass
 
-
-def lb_room(data):
-    """校验房主返回的房间榜单，只保留合法的脱敏记录。"""
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-        raise TypeError("房间返回的数据格式不正确")
-    months = [m for m in data.get("months", []) if lb.is_month(m)][: lb.MAX_MONTHS]
-    entries = []
-    for raw in data["entries"][: lb.MAX_PEERS * lb.MAX_MONTHS]:
-        try:
-            entries.append(lb.PeerMonth.model_validate(raw).model_dump(mode="json"))
-        except ValidationError:
-            continue
-    return months, [e for e in entries if e["month"] in months]
-
-
-def lb_client_sync():
-    """加入模式：推送本机最近几个月的汇总，并用房间返回的榜单替换本地的成员记录。"""
-    now = datetime.now(UTC)
+    if len(argv) < 2 or argv[0] not in ("passwd", "delete-user"):
+        raise SystemExit(cli.__doc__)
+    name = argv[1]
     with connect() as db:
-        db.execute("begin immediate")
-        cfg = lb_config(db)
-        if not (cfg["enabled"] and cfg["mode"] == "client"):
-            return {"ok": False, "error": "未开启加入模式", "at": iso(now)}
-        mine = lb_self(db, cfg, lb.recent(lb_current(now), lb.PUSH_MONTHS), now)
-    error = got = None
-    try:
-        status, data = room_post(
-            lb.sync_url(cfg["remote_hub_url"]),
-            cfg["room_token"],
-            {"entries": [lb.public(e) for e in mine]},
-        )
-        if 300 <= status < 400:
-            error = "房间地址发生了跳转（可能需要登录），请使用房主提供的联机地址"
-        elif status != 200:
-            error = LB_SYNC_ERRORS.get(status, f"房间返回 HTTP {status}")
-        else:
-            got = lb_room(data)
-    except (OSError, ValueError, TypeError) as ex:
-        reason = getattr(ex, "reason", None) or type(ex).__name__
-        error = f"无法连接房间：{str(reason)[:120]}"
-    members = None
-    with connect() as db:
-        db.execute("begin immediate")
-        cur = lb_config(db)
-        same = (cur["mode"], cur["remote_hub_url"], cur["room_token"]) == (
-            "client",
-            cfg["remote_hub_url"],
-            cfg["room_token"],
-        )
-        if got and same:
-            months, entries = got
-            for m in months:
-                db.execute(
-                    "delete from leaderboard_entries where month=? and is_self=0", (m,)
-                )
-            for e in entries:
-                if e["peer_id"] != cfg["peer_id"]:
-                    lb_upsert(db, e, False)
-            members = len({e["peer_id"] for e in entries} | {cfg["peer_id"]})
-        if same:
+        row = db.execute(
+            "select id,role from users where username=?", (name,)
+        ).fetchone()
+    if row is None:
+        raise SystemExit(f"没有用户 {name}")
+    if argv[0] == "passwd":
+        first = getpass.getpass("新密码：")
+        if first != getpass.getpass("再输入一次："):
+            raise SystemExit("两次输入不一致")
+        if not accounts.PASSWORD_MIN <= len(first) <= accounts.PASSWORD_MAX:
+            raise SystemExit("密码长度需为 8–128 位")
+        with connect() as db:
             db.execute(
-                "update leaderboard_config set last_sync_at=?,last_sync_ok=?,last_sync_error=? where id=1",
-                (iso(now), int(error is None), error),
+                "update users set password_hash=? where id=?",
+                (accounts.hash_password(first), row["id"]),
             )
-    return {"ok": error is None, "error": error, "members": members, "at": iso(now)}
-
-
-def lb_due():
+            db.execute("delete from user_sessions where user_id=?", (row["id"],))
+        if row["id"] == ADMIN_ID:
+            admin_password_file().unlink(missing_ok=True)
+        print(f"已重设 {name} 的密码，该用户的所有登录已失效。")
+        return
+    if row["id"] == ADMIN_ID:
+        raise SystemExit("不能删除初始管理员")
+    if (
+        "--yes" not in argv
+        and input(f"删除用户 {name} 及其全部用量数据？输入 yes 确认：") != "yes"
+    ):
+        raise SystemExit("已取消")
     with connect() as db:
-        cfg = lb_config(db)
-    if not (cfg["enabled"] and cfg["mode"] == "client"):
-        return False
-    last = cfg["last_sync_at"]
-    return (
-        last is None
-        or (datetime.now(UTC) - datetime.fromisoformat(last)).total_seconds()
-        >= cfg["sync_interval_sec"]
-    )
-
-
-async def leaderboard_loop():
-    while True:
-        await asyncio.sleep(30)
-        try:
-            if await asyncio.to_thread(lb_due):
-                await asyncio.to_thread(lb_client_sync)
-        except (OSError, ValueError, sqlite3.Error) as ex:
-            logging.getLogger(__name__).warning(
-                "Leaderboard sync skipped: %s", type(ex).__name__
+        db.execute("begin immediate")
+        counts = {
+            t: db.execute(f"delete from {t} where user_id=?", (row["id"],)).rowcount
+            for t in (
+                "usage_events",
+                "quota_snapshots",
+                "agent_heartbeats",
+                "agent_intervals",
+                "settings",
+                "subscription_plans",
+                "user_sessions",
             )
+        }
+        counts["invite_codes"] = db.execute(
+            "delete from invite_codes where used_by=? or created_by=?",
+            (row["id"], row["id"]),
+        ).rowcount
+        db.execute("delete from users where id=?", (row["id"],))
+    print(f"已删除用户 {name}：", ", ".join(f"{k} {v}" for k, v in counts.items()))
 
 
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True))
 if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1:
+        cli(sys.argv[1:])
+        raise SystemExit
     import uvicorn
 
-    host = os.getenv("HOST", "127.0.0.1")
-    if host not in ("localhost", "127.0.0.1", "::1") and not KEY:
-        raise SystemExit("Set API_KEY for LAN use")
-    uvicorn.run(app, host=host, port=int(os.getenv("PORT", "18765")))
+    uvicorn.run(
+        app, host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "18765"))
+    )

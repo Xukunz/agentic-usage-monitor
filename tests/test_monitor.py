@@ -13,14 +13,17 @@ import collector
 import hub
 import pricing
 
+ADMIN_KEY = "test-admin-key"  # 测试用假密钥：Bearer API_KEY 视为管理员
+ADMIN_AUTH = {"Authorization": "Bearer " + ADMIN_KEY}
+
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("SYNC_PRICES", "0")
     monkeypatch.setattr(hub, "DB", tmp_path / "test.db")
-    monkeypatch.setattr(hub, "KEY", "")
+    monkeypatch.setattr(hub, "KEY", ADMIN_KEY)
     monkeypatch.setattr(hub, "TZ", ZoneInfo("America/New_York"))
-    with TestClient(hub.app) as c:
+    with TestClient(hub.app, headers=ADMIN_AUTH) as c:
         yield c
 
 
@@ -510,7 +513,7 @@ def test_node_states(client, monkeypatch):
                 "update agent_heartbeats set last_seen_at=?",
                 (a.iso(now - timedelta(seconds=age)),),
             )
-            pc, new = hub.node_list(db, now)
+            pc, new = hub.node_list(db, 1, now)
             assert pc["status"] == state and pc["display_name"] == "win-pc"
             assert pc["event_count"] == pc["last_sync_count"] == 1
             assert new["status"] == "offline" and new["last_seen_at"] is None
@@ -598,8 +601,8 @@ def test_detail_calendar_and_per_tool_settings(client):
     assert client.get(endpoint).json()["day"] == 15
     assert client.get("/api/tools/claude_code/subscription").json()["day"] == 1
     with hub.connect() as db:
-        assert hub.billing_day(db, "codex") == 15
-        d = hub.tool_usage(db, "codex", "", now)
+        assert hub.billing_day(db, 1, "codex") == 15
+        d = hub.tool_usage(db, 1, "codex", "", now)
     assert d["today"]["events"] == d["week"]["events"] == d["month"]["events"] == 1
     assert d["weekly"]["2026-05-25"]["events"] == 1
     assert d["total"]["cost_usd"] == 4
@@ -650,7 +653,7 @@ def test_detail_window_duplicates_and_partial_coverage(client):
     )
     send(client, [event(-1, stamp(-1))], [quota(-1, 1.0001, 25)], machine="win")
     with hub.connect() as db:
-        d = hub.tool_usage(db, "codex", "win", now)
+        d = hub.tool_usage(db, 1, "codex", "win", now)
     assert d["total"]["events"] == 1 and d["subscription"]["total"]["events"] == 5
     g = d["subscription"]["groups"][0]
     five, week = g["5h"], g["7d"]
@@ -681,7 +684,7 @@ def test_adjacent_quota_windows_share_boundary_once(client):
         snapshots,
     )
     with hub.connect() as db:
-        sub = hub.subscription_usage(db, "codex", now)
+        sub = hub.subscription_usage(db, 1, "codex", now)
     five = sub["groups"][0]["5h"]
     assert [r["events"] for r in five["records"]] == [1, 1]
     assert five["estimated_count"] == 2 and five["estimated_total"] == 4
@@ -723,8 +726,8 @@ def test_detail_agy_groups_and_dsh_tiers(client):
         ],
     )
     with hub.connect() as db:
-        agy = hub.tool_usage(db, "antigravity", "", now)
-        dsh = hub.tool_usage(db, "deepseek_harness", "", now)
+        agy = hub.tool_usage(db, 1, "antigravity", "", now)
+        dsh = hub.tool_usage(db, 1, "deepseek_harness", "", now)
     assert [g["5h"]["cost_usd"] for g in agy["subscription"]["groups"]] == [2, 1]
     assert [g["7d"]["estimated_total"] for g in agy["subscription"]["groups"]] == [
         10,

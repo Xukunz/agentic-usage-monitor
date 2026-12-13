@@ -1,6 +1,6 @@
 import { signal, type Signal } from "@preact/signals";
 import { useEffect, useRef } from "preact/hooks";
-import { api, authRequired } from "./api";
+import { api, session } from "./api";
 import { hubDate, ingestNodes, timezone } from "./store";
 
 interface Entry<T> {
@@ -88,7 +88,7 @@ export function useApi<T>(
     if (cur.data === undefined || Date.now() - cur.fetchedAt > staleMs) void fetchKey<T>(key);
     if (!refreshMs) return;
     const id = window.setInterval(() => {
-      if (!document.hidden && !authRequired.peek()) void fetchKey<T>(key);
+      if (!document.hidden && session.peek()) void fetchKey<T>(key);
     }, refreshMs);
     const onVisible = () => {
       if (!document.hidden && Date.now() - entry<T>(key).peek().fetchedAt > refreshMs)
@@ -127,7 +127,7 @@ export function useApis<T>(keys: string[], opts: { refreshMs?: number } = {}) {
     }
     if (!opts.refreshMs) return;
     const id = window.setInterval(() => {
-      if (document.hidden || authRequired.peek()) return;
+      if (document.hidden || !session.peek()) return;
       for (const k of keys) void fetchKey<T>(k);
     }, opts.refreshMs);
     return () => clearInterval(id);

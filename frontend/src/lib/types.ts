@@ -209,6 +209,8 @@ export interface PriceEntry {
 export interface PricingResponse {
   prices: Record<string, PriceEntry>;
   models: string[];
+  /** 全局基准定价只有管理员可以修改与重算 */
+  editable: boolean;
 }
 
 export interface PriceUpdate {
@@ -429,11 +431,50 @@ export interface SubscriptionView {
   compare: CompareRow;
 }
 
-/* ───────────── 联机排行榜 ───────────── */
+/* ───────────── 账号 ───────────── */
+
+export type Role = "admin" | "user";
+
+export interface User {
+  id: number;
+  username: string;
+  display_name: string;
+  role: Role;
+  show_in_leaderboard: boolean;
+  share_roi: boolean;
+  created_at: string;
+}
+
+export interface MeResponse {
+  user: User;
+  via: "session" | "api_key";
+  /** 管理员仍在使用自动生成的初始密码 */
+  initial_password: boolean;
+}
+
+export interface AdminUser extends User {
+  events: number;
+  last_event_at: string | null;
+  nodes: number;
+  last_seen_at: string | null;
+}
+
+export type InviteStatus = "open" | "used" | "expired";
+
+export interface Invite {
+  code: string;
+  created_at: string;
+  expires_at: string | null;
+  used_at: string | null;
+  used_by: string | null;
+  created_by: string | null;
+  status: InviteStatus;
+}
+
+/* ───────────── 站内排行榜 ───────────── */
 
 export type LbSort = "cost" | "roi" | "tokens";
 export type LbTool = "all" | Tool;
-export type LbMode = "host" | "client";
 
 export interface LbToolUsage {
   cost_usd: number;
@@ -441,50 +482,29 @@ export interface LbToolUsage {
 }
 
 export interface LbEntry {
-  peer_id: string;
+  /** 成员标识的不可逆短哈希，仅作列表 key */
+  key: string;
   display_name: string;
   month: string;
-  is_self: boolean;
   total_cost_usd: number;
   total_tokens: number;
   by_tool: Partial<Record<Tool, LbToolUsage>>;
   monthly_fee_usd: number | null;
   roi: number | null;
-  updated_at: string;
-  /** 访客只读榜单里标记房主（访客没有「我」） */
-  is_host?: boolean;
+  /** 最近一次采集端心跳 */
+  updated_at: string | null;
+  /** 该月最后一条用量记录 */
+  last_active_at: string | null;
   /** 当前排序口径下的数值；未参与排名时为 null */
   value: number | null;
   rank: number | null;
   gap_to_first?: number;
+  /** 好友观看页没有「我」 */
+  is_me?: boolean;
   gap_to_self?: number | null;
 }
 
-export interface LbConfig {
-  enabled: boolean;
-  mode: LbMode;
-  peer_id: string;
-  display_name: string;
-  room_token: string;
-  remote_hub_url: string;
-  sync_interval_sec: number;
-  share_roi: boolean;
-  last_sync_at: string | null;
-  last_sync_ok: boolean | null;
-  last_sync_error: string | null;
-  updated_at: string;
-}
-
-export interface LbSync {
-  ok: boolean;
-  error: string | null;
-  members?: number | null;
-  at: string;
-  mode?: LbMode;
-}
-
 export interface LeaderboardView {
-  config: LbConfig;
   month: string;
   current_month: string;
   months: string[];
@@ -493,39 +513,23 @@ export interface LeaderboardView {
   members: number;
   entries: LbEntry[];
   unranked: LbEntry[];
-  limits: { max_body: number; max_peers: number; push_months: number };
+  me: { display_name: string; listed: boolean; share_roi: boolean };
+  /** 好友免登录观看链接，仅管理员可见 */
+  board: { enabled: boolean; token: string | null } | null;
   server_time: string;
   timezone: string;
-  sync?: LbSync | null;
 }
 
-/* ───────────── 访客只读榜单（GET leaderboard/public，凭房间密钥） ───────────── */
-
-export interface PublicLbEntry {
-  /** 成员标识的不可逆短哈希，仅作列表 key */
-  key: string;
-  display_name: string;
-  is_host: boolean;
-  month: string;
-  total_cost_usd: number;
-  total_tokens: number;
-  by_tool: Partial<Record<Tool, LbToolUsage>>;
-  roi: number | null;
-  updated_at: string;
-  value: number | null;
-  rank: number | null;
-  gap_to_first?: number;
-}
+/* ───────────── 好友免登录只读榜单（GET leaderboard/public，凭观看密钥） ───────────── */
 
 export interface PublicBoard {
-  host: string;
   month: string;
   current_month: string;
   months: string[];
   sort: LbSort;
   tool: LbTool;
   members: number;
-  entries: PublicLbEntry[];
-  unranked: PublicLbEntry[];
+  entries: LbEntry[];
+  unranked: LbEntry[];
   server_time: string;
 }

@@ -8,14 +8,14 @@ import { Empty, Seg, Skeleton, Spinner } from "../components/ui";
 import { fmtInt } from "../lib/format";
 import { clockOffset, startClock } from "../lib/store";
 import { TOOL_META } from "../lib/tools";
-import type { LbEntry, LbSort, LbTool, PublicBoard, PublicLbEntry, Tool } from "../lib/types";
+import type { LbSort, LbTool, PublicBoard, Tool } from "../lib/types";
 import { BoardSkeleton, fmtMetric, MonthStepper, monthLabel, readPref, Row, savePref, SORT_OPTIONS, TOOL_OPTIONS } from "./Leaderboard";
 
 /**
- * 好友免登录观看的只读排行榜（…/board#token=房间密钥）。
+ * 好友免登录观看的只读排行榜（…/board#token=观看密钥）。
  * 密钥只从 # 片段读取（浏览器不会把片段发给服务器，网关与 Hub 的访问日志里都不会出现），
  * 读取后立即从地址栏移除，只保存在当前标签页的 sessionStorage 中。
- * 这里没有导航、节点状态、联机设置等任何管理入口，也不会请求除 leaderboard/public 以外的接口。
+ * 这里没有导航、节点状态、账号等任何管理入口，也不会请求除 leaderboard/public 以外的接口。
  */
 
 export const BOARD_MODE = /\/board\/?$/.test(location.pathname);
@@ -70,7 +70,7 @@ async function fetchBoard(token: string, query: string): Promise<PublicBoard> {
   } catch {
     throw new BoardError("网络连接失败，请稍后重试", 0);
   }
-  if (res.type === "opaqueredirect") throw new BoardError("访问被网关拦截，请让房主确认观看链接是否正确", 302);
+  if (res.type === "opaqueredirect") throw new BoardError("访问被网关拦截，请让管理员确认观看链接是否正确", 302);
   let data: unknown = null;
   try {
     data = await res.json();
@@ -81,9 +81,9 @@ async function fetchBoard(token: string, query: string): Promise<PublicBoard> {
     const detail = (data as { detail?: unknown } | null)?.detail;
     const msg =
       res.status === 401
-        ? "房间密钥不正确，或房主已重置密钥"
+        ? "观看密钥不正确，或管理员已更换密钥"
         : res.status === 404
-          ? "房主暂未开启联机房间"
+          ? "管理员暂未开启好友观看链接"
           : res.status === 429
             ? "刷新过于频繁，请稍后再试"
             : typeof detail === "string"
@@ -96,15 +96,6 @@ async function fetchBoard(token: string, query: string): Promise<PublicBoard> {
   if (Number.isFinite(t)) clockOffset.value = t - Date.now();
   return board;
 }
-
-/** 访客条目映射到排行榜行的形状：访客没有「我」，也看不到月费与成员标识 */
-const toRow = (e: PublicLbEntry): LbEntry => ({
-  ...e,
-  peer_id: e.key,
-  is_self: false,
-  monthly_fee_usd: null,
-  gap_to_self: null,
-});
 
 /* ───────────── 输入密钥 ───────────── */
 
@@ -125,19 +116,19 @@ function TokenGate({ error, onSubmit }: { error: string; onSubmit: (token: strin
             <Trophy size={18} />
           </span>
           <div>
-            <h1 class="m-0 text-[17px] font-semibold tracking-tight">输入房间密钥查看排行榜</h1>
-            <div class="mt-0.5 text-[12.5px] text-ink-3">房主分享的观看链接会自动带上密钥</div>
+            <h1 class="m-0 text-[17px] font-semibold tracking-tight">输入观看密钥查看排行榜</h1>
+            <div class="mt-0.5 text-[12.5px] text-ink-3">管理员分享的观看链接会自动带上密钥</div>
           </div>
         </div>
         <label class="mt-5 grid gap-1 text-[11.5px] text-ink-3">
-          房间密钥
+          观看密钥
           <input
             class="field h-10 font-mono text-[13px]"
             type="password"
             autoComplete="off"
             spellcheck={false}
             value={value}
-            placeholder="好友提供的房间密钥"
+            placeholder="管理员提供的观看密钥"
             onInput={(e) => setValue((e.target as HTMLInputElement).value)}
           />
         </label>
@@ -147,7 +138,7 @@ function TokenGate({ error, onSubmit }: { error: string; onSubmit: (token: strin
         </button>
         <div class="mt-4 flex items-start gap-2 rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-[12px] leading-relaxed text-ink-3">
           <ShieldCheck size={15} class="mt-0.5 flex-none text-good" />
-          <span>只读查看：只显示房间成员的月度汇总（昵称、等效美金、Token 与各工具占比），不含任何明细。密钥只保存在当前标签页。</span>
+          <span>只读查看：只显示站内成员的月度汇总（昵称、等效美金、Token 与各工具占比），不含任何明细。密钥只保存在当前标签页。</span>
         </div>
       </form>
     </div>
@@ -210,7 +201,7 @@ function ReadOnlyBoard({ token, onBadToken }: { token: string; onBadToken: (msg:
     savePref(next);
   };
 
-  const list = (data?.entries ?? []).map(toRow);
+  const list = data?.entries ?? [];
   const top = Math.max(0, ...list.map((e) => e.value ?? 0));
   const proportional = pref.sort !== "roi" && pref.tool === "all";
   const metricLabel = SORT_OPTIONS.find((o) => o.value === pref.sort)!.label;
@@ -223,7 +214,7 @@ function ReadOnlyBoard({ token, onBadToken }: { token: string; onBadToken: (msg:
   return (
     <>
       <PageHeader
-        title="联机排行榜"
+        title="排行榜"
         eyebrow={
           <>
             <Eye size={13} /> 好友观看 · 只读
@@ -233,7 +224,7 @@ function ReadOnlyBoard({ token, onBadToken }: { token: string; onBadToken: (msg:
           data ? (
             <span class="inline-flex items-center gap-1.5">
               <span class="h-1.5 w-1.5 rounded-full bg-good" />
-              房主 {data.host} · {monthLabel(shownMonth)} {data.members} 人
+              {monthLabel(shownMonth)} {data.members} 人上榜
             </span>
           ) : error ? (
             <span class="text-bad">{error.message}</span>
@@ -264,7 +255,7 @@ function ReadOnlyBoard({ token, onBadToken }: { token: string; onBadToken: (msg:
           <Empty
             icon={<Users size={20} strokeWidth={1.7} />}
             title={error.message}
-            desc={error.status === 404 ? "房主开启联机房间后，刷新这个页面即可看到榜单。" : "稍后点击右上角「刷新」重试。"}
+            desc={error.status === 404 ? "管理员开启好友观看链接后，刷新这个页面即可看到榜单。" : "稍后点击右上角「刷新」重试。"}
           />
         </div>
       ) : !data ? (
@@ -287,7 +278,7 @@ function ReadOnlyBoard({ token, onBadToken }: { token: string; onBadToken: (msg:
               <span class="ml-1 text-[12px] font-normal text-ink-3">人</span>
             </Stat>
             <div class="col-span-2 sm:col-span-1">
-              <Stat label={pref.sort === "roi" ? "参与回本排名" : pref.sort === "tokens" ? "房间合计 Token" : "房间合计等效美金"}>
+              <Stat label={pref.sort === "roi" ? "参与回本排名" : pref.sort === "tokens" ? "全站合计 Token" : "全站合计等效美金"}>
                 {pref.sort === "roi" ? (
                   <>
                     {fmtInt(list.length)}
@@ -313,7 +304,7 @@ function ReadOnlyBoard({ token, onBadToken }: { token: string; onBadToken: (msg:
             {list.length ? (
               <ol class="m-0 list-none p-0">
                 {list.map((e) => (
-                  <Row key={e.peer_id} e={e} list={list} sort={pref.sort} tool={pref.tool} scale={proportional && top > 0 ? (e.value ?? 0) / top : 1} />
+                  <Row key={e.key} e={e} list={list} sort={pref.sort} tool={pref.tool} scale={proportional && top > 0 ? (e.value ?? 0) / top : 1} />
                 ))}
               </ol>
             ) : (
@@ -332,7 +323,7 @@ function ReadOnlyBoard({ token, onBadToken }: { token: string; onBadToken: (msg:
           </div>
 
           <p class="m-0 mt-3 text-[11.5px] leading-relaxed text-ink-3">
-            按房主所在时区的自然月统计，每分钟自动刷新。等效美金为 API 等价费用；回本倍数 = 包月工具的等效美金 ÷ 这些工具当月的月费合计，按量计费的工具不计入。成员数据为其最近一次同步的结果。
+            按站点所在时区的自然月统计，每分钟自动刷新。等效美金为 API 等价费用；回本倍数 = 包月工具的等效美金 ÷ 这些工具当月的月费合计，按量计费的工具不计入。关闭上榜的成员不会出现。
           </p>
         </div>
       )}
@@ -348,7 +339,7 @@ export function BoardApp() {
 
   useEffect(() => {
     startClock();
-    document.title = "刻度 · 联机排行榜（只读）";
+    document.title = "刻度 · 排行榜（只读）";
     // 在同一标签页打开另一条观看链接时只有 # 片段变化，页面不会重新加载
     const onHash = () => {
       if (!/token=/.test(location.hash)) return;
@@ -382,7 +373,7 @@ export function BoardApp() {
             <LogoMark size={28} />
             <span class="flex flex-col leading-none">
               <span class="text-[15px] font-semibold tracking-tight">刻度</span>
-              <span class="mt-[3px] hidden text-[10.5px] font-medium tracking-wide text-ink-3 sm:block">联机排行榜</span>
+              <span class="mt-[3px] hidden text-[10.5px] font-medium tracking-wide text-ink-3 sm:block">排行榜</span>
             </span>
           </span>
           <span class="chip !h-6 text-ink-3">
@@ -390,7 +381,7 @@ export function BoardApp() {
           </span>
           <div class="ml-auto flex items-center gap-1.5">
             {token && (
-              <button type="button" class="btn btn-ghost btn-icon" aria-label="更换房间密钥" title="更换房间密钥" onClick={() => forget()}>
+              <button type="button" class="btn btn-ghost btn-icon" aria-label="更换观看密钥" title="更换观看密钥" onClick={() => forget()}>
                 <LogOut size={16} />
               </button>
             )}
@@ -404,7 +395,7 @@ export function BoardApp() {
           <span class="inline-flex items-center gap-1.5">
             <KeyRound size={12} /> 刻度 · 好友只读观看
           </span>
-          <span>只显示房间成员的月度汇总，不含项目、会话或任何明细。</span>
+          <span>只显示站内成员的月度汇总，不含项目、会话或任何明细。</span>
         </footer>
       </main>
     </>

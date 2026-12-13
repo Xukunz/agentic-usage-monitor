@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 
 import hub
 
+ADMIN_KEY = "test-admin-key"  # 测试用假密钥：Bearer API_KEY 视为管理员
+ADMIN_AUTH = {"Authorization": "Bearer " + ADMIN_KEY}
+
 STATIC = Path(__file__).resolve().parents[1] / "static"
 
 
@@ -47,9 +50,8 @@ def test_bundle_has_no_root_relative_api_or_asset_paths():
 
 
 def test_bundle_only_calls_gateway_whitelisted_endpoints():
-    # 公网网关只放行固定的接口路径；档位、历史与横评都经由 tools/{tool}/subscription，
-    # 排行榜只用 leaderboard 与 leaderboard/config（移除成员也走 POST，网关不放行 DELETE）；
-    # 联机同步由 Hub 在后台发起，前端不直接调用
+    # 公网网关按白名单只放行界面需要的接口（见 README 的 nginx 示例）；档位、历史与横评都经由
+    # tools/{tool}/subscription，前端不直接调用 subscriptions、compare 与 history，也不调用上报入口
     js = read("main.js")
     for path in (
         "compare/subscriptions",
@@ -62,16 +64,31 @@ def test_bundle_only_calls_gateway_whitelisted_endpoints():
         assert path not in js, path
     assert "/subscription" in js
     assert "leaderboard/config" in js and "leaderboard?" in js
-    # 好友免登录观看只调用 leaderboard/public，并通过 X-Room-Token 请求头携带房间密钥
+    # 账号体系：登录、邀请码注册、会话、个人设置、采集令牌与管理员接口
+    for path in (
+        "auth/login",
+        "auth/register",
+        "auth/logout",
+        "auth/me",
+        "account/profile",
+        "account/password",
+        "account/token",
+        "admin/users",
+        "admin/invites",
+    ):
+        assert path in js, path
+    # 会话 Cookie 写请求统一携带防跨站请求头；前端不保存、不发送任何 Bearer 密钥
+    assert "X-Requested-With" in js and "Bearer" not in js
+    # 好友免登录观看只调用 leaderboard/public，并通过 X-Room-Token 请求头携带观看密钥
     assert "leaderboard/public?" in js and "X-Room-Token" in js
 
 
 def test_hub_serves_bundle(tmp_path, monkeypatch):
     monkeypatch.setenv("SYNC_PRICES", "0")
     monkeypatch.setattr(hub, "DB", tmp_path / "test.db")
-    monkeypatch.setattr(hub, "KEY", "")
+    monkeypatch.setattr(hub, "KEY", ADMIN_KEY)
     monkeypatch.setattr(hub, "TZ", ZoneInfo("America/New_York"))
-    with TestClient(hub.app) as c:
+    with TestClient(hub.app, headers=ADMIN_AUTH) as c:
         r = c.get("/")
         assert r.status_code == 200 and "text/html" in r.headers["content-type"]
         assert '<div id="app">' in r.text

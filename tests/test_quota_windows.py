@@ -267,7 +267,7 @@ def test_incomplete_week_is_outlier_and_does_not_blow_up_mom(client):  # noqa: F
         ingest(client, *week(start, cost, pct, f"wk{i}"))
     now = datetime(2026, 11, 20, 12, tzinfo=UTC)
     with hub.connect() as db:
-        view = hub.subscription_view(db, "codex", now)
+        view = hub.subscription_view(db, 1, "codex", now)
 
     weekly = view["granular"][0]["7d"]
     assert len(weekly["points"]) == 7 and weekly["outliers"] == 1

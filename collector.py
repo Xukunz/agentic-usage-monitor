@@ -19,12 +19,13 @@ if os.name == "nt" and Path("runtime/windows.json").is_file():
     for key, value in json.loads(
         Path("runtime/windows.json").read_text(encoding="utf-8-sig")
     ).items():
-        if key in ("HUB_URL", "MACHINE_ID", "API_KEY"):
+        if key in ("HUB_URL", "MACHINE_ID", "API_KEY", "INGEST_TOKEN"):
             os.environ[key] = value
 STATE = Path(os.getenv("STATE_FILE", "runtime/state.json"))
 HUB = os.getenv("HUB_URL", "http://127.0.0.1:18765").rstrip("/")
 MACHINE = os.getenv("MACHINE_ID") or platform.node()
-KEY = os.getenv("API_KEY", "")
+# 个人采集令牌（网页右上角「接入采集端」获取）；旧配置里的全局 API_KEY 仍然有效，归到管理员账号
+KEY = os.getenv("INGEST_TOKEN") or os.getenv("API_KEY", "")
 
 
 def save(state):

@@ -1,6 +1,6 @@
 # 刻度 · LLM Monitor
 
-**自托管的 AI 编程工具用量遥测面板。** 在每台机器上只读扫描 Codex、Claude Code、DeepSeek Harness、Antigravity 的本地日志，汇总到一个 Hub，按 API 等价美金统计用量、实时额度与订阅月回本倍数，并用「跨档位归一化」对比历史订阅月，帮你发现官方是否悄悄削减了额度。
+**自托管、多用户的 AI 编程工具用量遥测面板。** 在每台机器上只读扫描 Codex、Claude Code、DeepSeek Harness、Antigravity 的本地日志，汇总到一个 Hub，按 API 等价美金统计用量、实时额度与订阅月回本倍数，并用「跨档位归一化」对比历史订阅月，帮你发现官方是否悄悄削减了额度。好友用邀请码注册自己的账号，各自接入采集端，数据互相隔离，并在站内排行榜上比拼用量。
 
 - 后端：Python 3.11+、FastAPI 单进程、SQLite（WAL），无外部数据库
 - 前端：Vite + Preact + TypeScript + Tailwind CSS v4，构建产物只有 `index.html`、`main.js`、`style.css` 三个文件，全部相对路径，可原样挂在反向代理子路径下
@@ -9,15 +9,16 @@
 
 ## 核心特性
 
+- **多用户账号**：管理员生成邀请码，好友自助注册并登录；概览、详情、会话、节点、额度、档位与速率都严格按账号隔离。每个账号有自己的采集令牌（只能上报、不能读数据，可随时重置），Windows / Linux 采集端可经内网或公网入口上报。会话 Cookie 为 HttpOnly、SameSite=Lax，HTTPS 下加 Secure，密码用 scrypt 加盐哈希。
 - **四工具采集**：Codex、Claude Code、DeepSeek Harness、Antigravity。采集端只读本地日志，按文件偏移增量续读，断点原子提交，失败自动重试，上报按事件 ID 幂等去重。
 - **多端同步**：Linux（systemd 用户服务）与 Windows（任务计划程序）节点上报到同一个 Hub；顶部节点状态每 15 秒刷新心跳，显示每台机器的系统、最近同步与累计入库数。
 - **实时额度**：5 小时与每周窗口的剩余比例和逐秒倒计时，按已过时间与已用比例外推本窗口是否会提前用尽，并推算「满额价值」（窗口用满时的 API 等价美金）。
 - **订阅月与档位历史**：每个工具独立设置订阅刷新日；按生效日期记录升档 / 降档（如 Pro $20 → Max $100），历史月份始终按当时的档位计算，不被后来的换档污染。
 - **跨档位防削减对比**：5h 满额按天、周满额按周、等效消耗按订阅月画出走势，并按「每 $1 月费」与「折算 $20 基准档」归一化。低使用率窗口按近似推算保留，官方中途重置与离群窗口自动识别并默认剔除；最近窗口较历史基准下降超过 15% 即提示「疑似削减」。概览页的**订阅性价比横评**把三家包月工具放在同一把尺子上比较。
-- **联机排行榜**：与好友比较本月的总等效美金、各工具消耗结构与回本倍数。一台 Hub 做房主，其他人的 Hub 每 5 分钟推送一次脱敏后的月度汇总；房间密钥与 API_KEY 完全隔离，联机数据不含项目名、路径、会话 ID 或主机名。房主可以把「好友免登录观看链接」发给只想看榜的朋友，对方不用登录统一入口就能看只读榜单。
+- **站内排行榜**：开箱即用、零配置，汇总本站所有开启上榜的成员，比较当月或历史月份的总等效美金、各工具消耗结构、总 Token 与回本倍数。榜单只有昵称与月度汇总，不含项目名、路径、会话 ID 或主机名；每个人都可以关闭上榜或单独关闭回本倍数。管理员还可以开启「好友免登录观看链接」，给没有账号的朋友只读看榜。
 - **模型速率（tok/s）**：从四个工具的日志里取每轮请求的端到端耗时（请求发出 → 响应完成，含首字延迟），按模型统计加权平均输出速率与中位数；概览有速率榜，各家详情的模型占比和会话逐轮明细也会标出耗时与 tok/s。日志里没有耗时的轮次记为空，不做估算。
 - **DeepSeek 峰谷计价**：工作日北京时间峰时按双倍计价（排除中国法定节假日），统计谷时节省与节省率，并画出当天的峰谷时段。
-- **定价管理**：每日同步 LiteLLM 基准价，可为任意模型设置本地单价或别名，保存后重算全部历史费用。
+- **定价管理**：每日同步 LiteLLM 基准价；全局基准定价全站共享，由管理员设置本地单价或别名并重算全部历史费用，普通成员只读，排行榜因此口径一致。
 - **会话明细**：按关键字、工具、节点、模型、时间筛选和排序，在侧边抽屉（移动端为底部弹层）查看逐轮 Token 与费用。
 - **隐私**：Hub 只保存用量元数据（模型、Token、时间、项目名、会话 ID），不保存提示词、回答或 OAuth 凭据。
 
@@ -33,22 +34,24 @@ flowchart LR
     LOG --> L
     LOG --> W
   end
-  L -- "POST /api/ingest<br/>Bearer API_KEY" --> H
-  W -- "内网 / Tailscale" --> H
+  L -- "POST /api/ingest<br/>Bearer 个人采集令牌" --> H
+  W -- "内网 / Tailscale 或公网 ingest 入口" --> H
   H[Hub · hub.py<br/>FastAPI + SQLite WAL<br/>托管 static/ 三个文件]
   H -. 每 24 小时 .-> LL[(LiteLLM 价格表)]
-  B1[浏览器 · 直连根路径<br/>sessionStorage 保存密钥] --> H
-  B2[浏览器 · 公网] --> P[反向代理 /llm-monitor/<br/>白名单 + 身份认证<br/>认证后注入 Bearer]
+  B1[浏览器 · 直连根路径<br/>账号登录 · 会话 Cookie] --> H
+  B2[浏览器 · 公网] --> P[反向代理 /llm-monitor/<br/>路径白名单 + 限速<br/>透传 Cookie 与 Authorization]
   P --> H
 ```
 
 | 目录 / 文件 | 作用 |
 |---|---|
-| `hub.py` | Hub：接收上报、统计聚合、订阅月与档位历史、托管静态页面 |
+| `hub.py` | Hub：账号与会话、接收上报、按用户统计聚合、订阅月与档位历史、站内排行榜、托管静态页面 |
+| `accounts.py` | 密码哈希（scrypt）、会话与令牌生成、账号相关请求模型 |
+| `leaderboard.py` | 排行榜口径：月份、脱敏条目、排序与差额（纯函数） |
 | `plans.py` | 订阅档位匹配、跨档位归一化与环比「疑似削减」判定（纯函数） |
 | `pricing.py` · `pricing_overrides.json` | 价表下载、别名解析、峰谷计价与历史重算 |
 | `collector.py` · `adapters.py` | 采集端与四个工具的日志解析器 |
-| `schema.sql` | SQLite 表结构（启动时自动建表） |
+| `schema.sql` | SQLite 表结构（启动时自动建表；旧版单用户库先备份再自动迁移） |
 | `frontend/` | 界面源码，`npm run build` 输出到 `static/` |
 | `static/` | 已构建的界面（提交在仓库中，部署无需 Node） |
 | `deploy/` | systemd 服务模板、环境变量示例、Windows 一键安装脚本 |
@@ -65,7 +68,9 @@ python3 -m venv .venv
 .venv/bin/python hub.py
 ```
 
-另开一个终端执行 `.venv/bin/python collector.py`（只扫描一次可加 `--once`），然后打开 <http://127.0.0.1:18765/>。默认只监听本机回环地址且不鉴权；启用鉴权后点击「密钥」输入，浏览器只在 sessionStorage 中保存。需要跨机访问时请先阅读下面的部署说明并设置 `API_KEY`。
+首次启动会自动创建管理员 `admin`，随机初始密码写在 `runtime/admin-initial-password.txt`（权限 600，只有本机用户可读），日志里只给出文件路径。打开 <http://127.0.0.1:18765/> 用它登录，然后在右上角头像 →「个人设置」里修改密码，修改后这个文件会自动删除。也可以在首次启动前设置 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 指定管理员账号。
+
+登录后点右上角头像 →「接入采集端」复制自己的采集令牌，另开一个终端执行 `INGEST_TOKEN=<令牌> .venv/bin/python collector.py`（只扫描一次可加 `--once`）。需要跨机访问时请先阅读下面的部署说明。
 
 全部环境变量及说明见 [.env.example](.env.example)。
 
@@ -83,7 +88,9 @@ cp deploy/llm-*.service ~/.config/systemd/user/
 chmod 600 ~/.config/llm-monitor/*.env
 ```
 
-跨机使用时，把 `hub.env` 的 `HOST` 设为本机的内网或 Tailscale 地址，`collector.env` 的 `HUB_URL` 填写同一地址和端口（例如 `http://100.64.0.10:18765`），两边配置相同的随机 `API_KEY`。密钥同时拥有读取、上报和修改定价的权限：只让可信节点通过加密网络访问，不要把 Hub 端口直接暴露到公网。
+跨机使用时，把 `hub.env` 的 `HOST` 设为本机的内网或 Tailscale 地址，`collector.env` 的 `HUB_URL` 填写同一地址和端口（例如 `http://100.64.0.10:18765`），`INGEST_TOKEN` 填写网页上「接入采集端」里的个人采集令牌。需要公网访问时请放在下文的反向代理之后，不要把 Hub 端口直接暴露到公网。
+
+`API_KEY` 是旧版的全局密钥，现在可选：设置后它等同于管理员（id 1）的凭据，可读写全部接口，旧的采集端不改配置也能继续上报到管理员账号。新部署建议留空，各节点改用个人采集令牌。
 
 ```bash
 systemctl --user daemon-reload
@@ -95,61 +102,83 @@ journalctl --user -u llm-hub -u llm-collector -f
 
 ## Windows 采集端
 
-1. 安装 Python 3.11+（带 `py` 启动器，或把 `python` 加入 PATH），确认这台电脑能访问 Hub 的内网地址。
-2. 把仓库克隆或解压到当前用户的固定目录，双击 `deploy\install.bat`，按提示输入 Hub URL、API_KEY 和节点名（例如 `win-pc`）。
-3. 脚本会创建虚拟环境、安装 zstandard，并以当前用户注册计划任务 `LLM-Monitor-<用户名>`：立即用 `pythonw.exe` 在后台运行，之后每次登录自动启动。可在 Hub 顶部节点状态或 `runtime\collector.log` 确认。连接参数以明文保存在 `runtime\windows.json`，脚本会收紧 runtime 目录的 ACL，请勿同步或分享该目录。
-4. 更换配置时重新运行安装脚本；在任务计划程序中停止并删除对应任务即可取消自启。自定义日志路径请设置用户环境变量后重新登录（`runtime\windows.json` 中的连接参数优先于环境变量）。
+好友注册账号后，在自己的 Windows 电脑上接入：
+
+1. 安装 Python 3.11+（带 `py` 启动器，或把 `python` 加入 PATH）。
+2. 把仓库克隆或解压到当前用户的固定目录。登录网页，点右上角头像 →「接入采集端」：复制个人采集令牌（默认打码，可显示、复制、重置）和一键安装命令，例如 `powershell -ExecutionPolicy Bypass -File deploy\install.ps1 -Hub https://example.com/llm-monitor`。Hub 地址可以是内网直连地址，也可以是反向代理的公网子路径（需按下文放行 ingest 入口）。
+3. 在项目目录的 PowerShell 里运行这条命令（也可以双击 `deploy\install.bat` 再按提示输入 Hub 地址），按提示粘贴采集令牌——输入时不显示，也不会进入命令历史——机器名直接回车使用电脑名。
+4. 脚本会创建虚拟环境、安装 zstandard，并以当前用户注册计划任务 `LLM-Monitor-<用户名>`：立即用 `pythonw.exe` 在后台运行，之后每次登录自动启动。约一分钟后网页顶部会出现这台电脑的节点，日志在 `runtime\collector.log`。连接参数以明文保存在 `runtime\windows.json`（`HUB_URL`、`MACHINE_ID`、`INGEST_TOKEN`），脚本会收紧 runtime 目录的 ACL，请勿同步或分享该目录。
+5. 更换配置时重新运行安装脚本；在网页上重置令牌后旧令牌立即失效，需要重新运行脚本填入新令牌。在任务计划程序中停止并删除对应任务即可取消自启。自定义日志路径请设置用户环境变量后重新登录（`runtime\windows.json` 中的连接参数优先于环境变量）。
+
+旧版用 `API_KEY` 安装的节点无需改动，数据继续归管理员账号。
 
 ## 通过反向代理子路径公开访问（可选）
 
-界面的所有资源和接口都用相对路径（`./main.js?v=哈希`、`./api/…`），路由使用 `#/overview`、`#/detail/codex` 这样的 hash，因此可以原样挂在任意子路径下。推荐做法：
+界面的所有资源和接口都用相对路径（`./main.js?v=哈希`、`./api/…`），路由使用 `#/overview`、`#/detail/codex` 这样的 hash，因此可以原样挂在任意子路径下。登录由 Hub 自己的账号体系处理，反向代理只需要：
 
-- 代理先完成你自己的身份认证（统一登录、Basic Auth、零信任网关等），再**移除前缀**并**注入** `Authorization: Bearer <API_KEY>`；前端检测到自己不在根路径时不会再要求输入密钥，登录过期时刷新页面交给代理重新认证。
-- 只放行页面、两个静态文件和界面需要的接口，**不要放行 `/api/ingest`**：采集端只走内网直连地址，不能填写公网 URL。
+- **不要**再接入统一登录或注入 `Authorization`（注入任何密钥都会让所有访客变成管理员），而是原样透传浏览器的 `Authorization` 与 Hub 的会话 Cookie `kedu_session`；同域其他服务的 Cookie 最好不要转发给 Hub。
+- 设置 `X-Forwarded-Prefix`（子路径，用于会话 Cookie 的 `Path`）、`X-Forwarded-Proto https`（HTTPS 下加 `Secure`）和 `X-Real-IP`（真实访客 IP，用于登录限速）。
+- 只放行页面、两个静态文件和界面需要的接口；采集端上报、登录 / 注册单独精确匹配并严格限速。
 - 关闭内容缓存（`Cache-Control: no-store`），版本更新由 `?v=` 哈希保证。
 
-nginx 示例（白名单之外的路径一律拒绝）：
+nginx 示例（白名单之外的路径一律拒绝；在 Cloudflare 等 CDN 之后，请把限速键和 `X-Real-IP` 换成真实访客 IP，例如 `$http_cf_connecting_ip`）：
 
 ```nginx
+# http 块
+limit_req_zone $binary_remote_addr zone=kedu_ingest:1m rate=60r/m;
+limit_req_zone $binary_remote_addr zone=kedu_auth:1m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=kedu_api:2m rate=300r/m;
+map $cookie_kedu_session $kedu_cookie { "" ""; default "kedu_session=$cookie_kedu_session"; }
+
+# server 块（精确匹配优先于下面的前缀规则）
 location = /llm-monitor { return 301 /llm-monitor/; }
 
-location ~ ^/llm-monitor/(main[.]js|style[.]css|api/(summary|nodes|sessions|pricing|refresh|recalculate|leaderboard(/config)?|tools/(codex|claude_code|deepseek_harness|antigravity)/(detail|subscription)))?$ {
-    # 在这里接入你的身份认证，例如 auth_request /auth;
-    rewrite ^/llm-monitor/(.*)$ /$1 break;
-    proxy_pass http://127.0.0.1:18765;
-    proxy_set_header Authorization "Bearer <API_KEY>";
-    add_header Cache-Control "no-store" always;
-}
-
-location /llm-monitor/ { return 404; }
-```
-
-订阅档位、历史订阅月和横评数据都经由已在白名单内的 `tools/{tool}/subscription` 返回；排行榜页面只用 `leaderboard` 与 `leaderboard/config`（移除成员也走 POST，代理不必放行 DELETE）。`tests/test_static_bundle.py` 会检查构建产物没有调用白名单以外的接口。
-
-**让公网上的好友加入排行榜（可选）**：好友的 Hub 需要能 POST 到你的 `/api/leaderboard/sync`。这个入口**不经过**你的统一登录、**不注入** API_KEY，由 Hub 自己校验房间密钥；只放行 POST，并限制体积与频率：
-
-```nginx
-# http 块
-limit_req_zone $binary_remote_addr zone=lb_sync:1m rate=20r/m;  # 在 Cloudflare 等 CDN 之后请改用真实访客 IP
-
-# server 块（精确匹配优先于上面的前缀规则）
-location = /llm-monitor/api/leaderboard/sync {
+# 采集端上报：凭个人采集令牌由 Hub 鉴权，只放行 POST，请求体 ≤ 4 MiB
+location = /llm-monitor/api/ingest {
     if ($request_method != POST) { return 405; }
-    limit_req zone=lb_sync burst=10 nodelay;
+    limit_req zone=kedu_ingest burst=60 nodelay;
     limit_req_status 429;
-    client_max_body_size 16k;
-    proxy_pass http://127.0.0.1:18765/api/leaderboard/sync;
+    client_max_body_size 4m;
+    proxy_pass http://127.0.0.1:18765/api/ingest;
+    proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header Cookie "";
 }
+
+# 登录与邀请码注册（Hub 另有按来源与按用户名的失败计数）；register 照此再写一份
+location = /llm-monitor/api/auth/login {
+    if ($request_method != POST) { return 405; }
+    limit_req zone=kedu_auth burst=10 nodelay;
+    limit_req_status 429;
+    client_max_body_size 4k;
+    proxy_pass http://127.0.0.1:18765/api/auth/login;
+    proxy_set_header X-Forwarded-Prefix /llm-monitor;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Cookie $kedu_cookie;
+}
+
+location ^~ /llm-monitor/ {
+    if ($uri !~ "^/llm-monitor/(main[.]js|style[.]css|api/(summary|nodes|sessions|pricing|refresh|recalculate|subscriptions(/[0-9]{1,9})?|compare/subscriptions|leaderboard(/config)?|tools/(codex|claude_code|deepseek_harness|antigravity)/(detail|subscription|history)|auth/(me|logout)|account/(profile|password|token)|admin/(users|invites(/[A-Za-z0-9-]{1,32})?)))?$") { return 405; }
+    if ($request_method !~ "^(GET|HEAD|POST|PUT|DELETE)$") { return 405; }
+    limit_req zone=kedu_api burst=150 nodelay;
+    limit_req_status 429;
+    client_max_body_size 64k;
+    proxy_pass http://127.0.0.1:18765/;
+    proxy_set_header X-Forwarded-Prefix /llm-monitor;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Cookie $kedu_cookie;
+    add_header Cache-Control "private, no-store, max-age=0" always;
+}
 ```
 
-好友只在同一内网（如 Tailscale）时不需要这一步，直接填写 Hub 的内网地址即可。
+`Authorization` 不做设置即原样透传。所有私密接口未登录时返回 401（前端随即显示登录页），采集令牌访问上报以外的接口返回 403；用会话 Cookie 发起的写请求必须带 `X-Requested-With: kedu` 请求头（前端自动携带），可抵御跨站请求伪造。`tests/test_static_bundle.py` 会检查构建产物调用的接口都在上面的白名单内。
 
-**好友免登录观看（可选）**：只读榜单页 `/board` 与它用到的 `main.js`、`style.css` 不含任何数据，可以不经登录放行；榜单数据只经 `GET /api/leaderboard/public` 返回，由 Hub 按请求头 `X-Room-Token` 校验房间密钥。三处都要写成精确匹配，否则会落进上面需要登录的前缀规则：
+**好友免登录观看（可选）**：只读榜单页 `/board` 与它用到的 `main.js`、`style.css` 不含任何数据；榜单数据只经 `GET /api/leaderboard/public` 返回，由 Hub 按请求头 `X-Room-Token` 校验观看密钥（管理员在「排行榜 → 好友观看链接」里开启）。上面的前缀规则已放行静态文件，再给这两处加精确匹配：
 
 ```nginx
 # http 块
-limit_req_zone $binary_remote_addr zone=lb_public:1m rate=20r/m;
+limit_req_zone $binary_remote_addr zone=kedu_public:1m rate=20r/m;
 
 # server 块
 location = /llm-monitor/board {
@@ -159,11 +188,9 @@ location = /llm-monitor/board {
     proxy_set_header Cookie "";
     add_header Referrer-Policy no-referrer always;
 }
-location = /llm-monitor/main.js   { proxy_pass http://127.0.0.1:18765/main.js;   proxy_set_header Authorization ""; proxy_set_header Cookie ""; }
-location = /llm-monitor/style.css { proxy_pass http://127.0.0.1:18765/style.css; proxy_set_header Authorization ""; proxy_set_header Cookie ""; }
 location = /llm-monitor/api/leaderboard/public {
     if ($request_method != GET) { return 405; }
-    limit_req zone=lb_public burst=10 nodelay;
+    limit_req zone=kedu_public burst=10 nodelay;
     limit_req_status 429;
     proxy_pass http://127.0.0.1:18765/api/leaderboard/public$is_args$args;
     proxy_set_header Authorization "";
@@ -171,13 +198,23 @@ location = /llm-monitor/api/leaderboard/public {
 }
 ```
 
+## 多用户与邀请
+
+- **首次登录**：见「快速开始」。管理员初始密码在 `runtime/admin-initial-password.txt`，改密码后自动删除；忘记密码时在服务器上运行 `.venv/bin/python hub.py passwd <用户名>`（交互输入，不进命令历史）。
+- **邀请好友**：管理员点右上角头像 →「用户与邀请」→「生成邀请码」（有效期 1 / 7 / 30 天或不过期，只能使用一次），自动复制「注册链接 + 邀请码」发给好友。注册链接形如 `<站点>/#/register?invite=XXXX-XXXX-XXXX`，打开后自动切到注册并填好邀请码。未使用的邀请码可以作废。
+- **好友接入**：注册后点右上角头像 →「接入采集端」，按 Windows 或 Linux 的说明配置采集端（见上文）。数据只归自己的账号。
+- **隔离**：每个账号只能看到自己的概览、详情、会话、节点、额度、档位与速率；同名的会话 ID、事件 ID 或节点名在不同账号间互不影响。全局基准定价全站共享，只有管理员能修改与重算。
+- **删除账号**：`.venv/bin/python hub.py delete-user <用户名>`（会删除该用户的全部用量、额度、心跳、档位、设置与会话；管理员账号不能删除）。
+- **从单用户版升级**：启动时检测到旧库会先用 SQLite 在线备份到 `runtime/hub-before-multiuser-<时间>.db`，再在一个事务里迁移：全部历史归管理员（id 1），唯一约束改为按用户，旧排行榜的昵称与「公开回本倍数」设置沿用到管理员。旧的 `API_KEY` 继续等同于管理员，已部署的采集端不用改配置。
+
 ## 界面导航
 
 - **用量概览**：今日、本月、历史累计、订阅性价比横评、实时额度、近期趋势与模型平均速率，可按节点查看。
 - **各家详情**：切换四个工具；今日、本周、本月、累计和模型占比随所选节点变化，趋势图提供近 14 天、近 12 周、近 12 个月三种粒度。自然周按 Hub 时区从周一算到周日，与账号的 168 小时额度窗口分开统计。订阅制工具下方是本订阅月、额度窗口明细和历史订阅月对比；按量计费的 DeepSeek Harness 只显示本月消耗、峰谷价分布和用量走势，没有档位、刷新日与防削减对比。
-- **排行榜**：联机好友的本月用量 PK，见下文「联机排行榜」。
+- **排行榜**：站内成员的月度用量 PK，见下文「站内排行榜」。
 - **会话明细**：额外提供工具和模型筛选，切回概览时这些筛选不生效；抽屉里的逐轮明细列出每轮耗时与 tok/s。
-- **定价管理**：维护单价、别名，重算历史费用。
+- **定价管理**：管理员维护全局单价、别名并重算历史费用；普通成员只读查看自己用过的模型。
+- **右上角头像菜单**：接入采集端（采集令牌与 Windows / Linux 配置说明）、个人设置（昵称、密码、上榜与回本倍数开关）、用户与邀请（仅管理员：生成 / 作废邀请码、一键复制「注册链接 + 邀请码」、查看用户列表）、退出登录。
 - 概览与详情可在 API 等价美金和 Token 之间切换，选择保存在浏览器。界面支持浅色 / 深色并适配移动端。
 - **节点状态灯**：最近一次心跳距今不足 3 个采集间隔（默认 180 秒）为绿灯，超过显示黄灯，超过 900 秒或从未上报显示红灯；时间以 Hub 为准。没有日志变化时「上次同步 0 条」属正常现象。
 
@@ -234,37 +271,34 @@ set -a && . ~/.config/llm-monitor/collector.env && set +a && .venv/bin/python co
 
 Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --backfill-durations`。
 
-## 联机排行榜
+## 站内排行榜
 
-「排行榜」页按自然月（Hub 时区）比较联机成员的**本月等效美金**、**回本倍数**或**总 Token**，可切换月份、按单个工具筛选。前三名带名次徽章，自己的行高亮；每行有四家工具的消耗结构条（悬停或点按看各工具美金与 Token）、与第一名和与自己的差额、回本倍数和最后同步时间。
+「排行榜」页按自然月（Hub 时区）比较本站所有开启上榜成员的**等效美金**、**回本倍数**或**总 Token**，可切换当月与历史月份（最近 12 个月）、按单个工具筛选。前三名带名次徽章，自己的行标「我」并高亮；每行有四家工具的消耗结构条（悬停或点按看各工具美金与 Token）、与第一名和与自己的差额、回本倍数和最后活跃时间。不需要任何配置：好友注册并接入采集端、有用量后自动上榜。
 
-开启方法：「排行榜 → 联机设置」。
+榜单只展示这些字段：名次、昵称、月份、等效美金、Token、各工具的美金与 Token、回本倍数（对方开启公开时）、最后活跃时间；成员标识是不可逆的短哈希，不含用户名、项目名、会话 ID 或节点名。在「个人设置」里可以关闭「在排行榜中显示我」（其他人看不到你，你仍可看榜）或单独关闭「公开回本倍数」。
 
-- **作为房主**：开启联机后自动生成房间密钥，点「复制邀请信息」把「房间地址 + 密钥」发给好友。房间地址默认取当前页面地址；好友不在同一内网时，请改成公网地址并按上文配置反向代理的联机入口。房主可以在设置里移除成员；对方仍持有密钥时会在下次同步重新出现，如需拒绝请「重置密钥」。
-- **好友免登录观看**：房主的联机设置里有「好友免登录观看链接」（`<房间地址>/board#token=<房间密钥>`）。对方打开后只看到只读榜单（可切月份、口径、工具和深浅色），没有导航、节点状态和任何设置；密钥从地址栏移除，只保存在当前标签页。公网访问需要按上文放行 `/board` 与 public 接口。这个链接里就是房间密钥，拿到的人也能以成员身份加入房间（不能冒充他人），只发给信任的朋友；「重置密钥」后旧链接立即失效。
-- **加入好友房间**：粘贴好友发来的邀请文字（自动填好地址与密钥），点「保存并测试连通性」。之后 Hub 在后台每 5 分钟（可改为 15 分钟或 1 小时）推送一次本机最近 3 个自然月的汇总，同时拉回房间榜单；页面上的「立即同步」会马上推送一次。换房间或切换模式时会清空旧房间的成员记录。
+**好友免登录观看**：管理员在「排行榜 → 好友观看链接」里开启后，可复制 `<站点>/board#token=<观看密钥>` 发给没有账号的朋友。对方只看到与站内相同的只读榜单（可切月份、口径、工具和深浅色），没有导航、节点状态和任何设置；密钥放在 `#` 片段里，不会进入网关或 Hub 的访问日志，读取后从地址栏移除、只保存在当前标签页。观看密钥只能读这一个接口；「更换密钥」后旧链接立即失效，关闭后一律返回「未开启」。公网访问需要按上文放行 `/board` 与 public 接口。
 
-联机只交换这些字段：成员标识（随机生成）、昵称、月份、等效美金、Token、各工具的美金与 Token、月费与回本倍数（可在设置里关闭公开）、更新时间。房主按严格的字段白名单校验，多出任何字段（如项目名、会话 ID、主机名）整条拒收；单次请求体不超过 16 KiB、最多 3 个月；每个来源每分钟最多 30 次；房间最多 50 人；成员不能冒用房主的标识。房间密钥只用于 `/api/leaderboard/sync`，不能访问其他接口，也不能设置成与 API_KEY 相同。
-
-回本倍数 = 当月有用量、且月费大于 0 的工具的等效美金 ÷ 这些工具当月的加权月费；按量计费的工具（DeepSeek Harness）计入总美金，但不计入回本倍数。按回本倍数排序时，未公开月费或没有包月工具的成员列在「未参与排名」。
+回本倍数 = 当月有用量、且月费大于 0 的工具的等效美金 ÷ 这些工具当月的加权月费；按量计费的工具（DeepSeek Harness）计入总美金，但不计入回本倍数。按回本倍数排序时，未公开回本倍数或没有包月工具的成员列在「未参与回本排名」。
 
 ## 配置
 
 | 变量 | 默认值与用途 |
 |---|---|
-| `HOST` / `PORT` | `127.0.0.1` / `18765`。通过 hub.py 启动且绑定非回环地址时必须设置 `API_KEY` |
-| `API_KEY` | 默认为空，只适合可信本机。所有 API 使用 `Authorization: Bearer` 鉴权 |
+| `HOST` / `PORT` | `127.0.0.1` / `18765`。跨机访问时设为内网或 Tailscale 地址；公网请经反向代理 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 只在数据库里还没有任何用户时生效，用来创建初始管理员。默认 `admin` 与随机密码（写入 `runtime/admin-initial-password.txt`） |
+| `API_KEY` | 可选的旧版全局密钥：`Authorization: Bearer <API_KEY>` 等同于管理员，可读写全部接口，供旧采集端与脚本使用。默认为空即不启用 |
 | `APP_TIMEZONE` | 系统时区。可设 `America/New_York`、`Asia/Shanghai` 等 IANA 名称 |
 | `DB_FILE` / `SYNC_PRICES` | `runtime/hub.db`。`SYNC_PRICES=0` 关闭自动下载价表 |
-| `LEADERBOARD_SYNC` | 默认 1。设为 0 时 Hub 不在后台定时向好友房间推送（「立即同步」仍可用） |
-| `HUB_URL` / `MACHINE_ID` | `http://127.0.0.1:18765` / 主机名。每台机器使用不同 ID |
+| `HUB_URL` / `MACHINE_ID` | `http://127.0.0.1:18765` / 主机名。可以是直连地址，也可以是反向代理的公网子路径；每台机器使用不同 ID |
+| `INGEST_TOKEN` | 采集端使用的个人采集令牌（网页右上角「接入采集端」）。未设置时回退到 `API_KEY`，即上报到管理员账号 |
 | `STATE_FILE` / `SYNC_SECONDS` | `runtime/state.json` / 60 秒 |
 | `EXPECTED_NODES` / `NODE_ALIASES` | 预期节点 ID（逗号分隔），从未接入的机器也会显示。别名格式 `PC-123=win-pc,server=linux`，只改变顶部显示 |
 | `REMOTE_QUOTA` | 设为 0 禁止 Claude Code 与 Antigravity 在线查询额度。多端共用账号时建议只在一个常开节点启用 |
 | `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `DSH_HOME` | 用户目录下的 `.codex`、`.claude`、`.dsh` |
 | `ANTIGRAVITY_HOME` | 指向包含 conversations 的根目录。未设置时扫描 `~/.gemini/antigravity`、`~/.gemini/antigravity-cli`、`~/.antigravity`、`~/.config/Antigravity`、`~/.local/share/Antigravity` 及 Windows `APPDATA` / `LOCALAPPDATA` 下的 Antigravity |
 
-默认每个工具的所有节点使用同一账号；不同账号请分别部署 Hub。
+同一用户的所有节点视为同一套工具账号（额度取各节点的最新快照）；不同的人请各自注册账号，而不是共用一个。
 
 ## 采集与统计口径
 
@@ -272,43 +306,51 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 - **Claude Code** 递归读取 projects 和子代理，只取完整的 assistant usage，按 `message.id` 合并流式更新与分叉副本。额度通过 `.credentials.json` 中的 OAuth 访问令牌只向 Anthropic 官方 usage 接口查询：每个节点默认 10 分钟一次，手动刷新由下一次心跳领取，最短间隔 5 分钟，遇到 429 时延长等待。凭据失效请用原 CLI 重新登录。
 - **DeepSeek Harness** 解压 sessions 下的 `session.jsonl.zstd` 与 `session.v4.jsonl.zstd`，按 seq、time 和 `data.usage` 记录响应及带 usage 的压缩摘要，兼容 `uncachedInputTokens` 与独立的 `inputTokens`；忽略嵌套流与 projcache 汇总以免重复。没有额度面板。
 - **Antigravity** 读取 `conversations/*.db` 中 `gen_metadata.data` 的 Protobuf 生成记录（模型、独立输入、输出、缓存写与读），按关联的 `steps.metadata` 取时间，项目名来自 `conversation_summaries.db`；缺少可关联时间的记录会跳过，也兼容含 timestamp、model、usage 的 JSONL。登录后解析 `agy usage --json` 的分组额度，按 Gemini、Claude/GPT 分别显示 5h 与每周窗口，缺少重置时间时只显示剩余比例。
-- **去重与断点**：事件 ID 为 `SHA-256(tool:session_id:event_id)`，同一事件保留首次入库的机器归属。首次运行（没有 state.json）会扫描全部可读历史。每次上报最多 500 条、512 KiB，超限自动拆批，单次 HTTP 超时 45 秒；全部成功后才原子提交断点。普通文件按字节偏移续读，zstd 按解压后的偏移续读，有变化的 SQLite 会话重新扫描并幂等入库。恢复空数据库时，先停采集端，再把 state.json 移走后重启以全量重放；不要在节点间共享 state.json。
+- **去重与断点**：事件 ID 为 `SHA-256(tool:session_id:event_id)`（管理员沿用这一格式，其他用户在前面加 `u<用户 ID>:`，因此不同账号的同名事件互不覆盖），同一事件保留首次入库的机器归属。首次运行（没有 state.json）会扫描全部可读历史。每次上报最多 500 条、512 KiB，超限自动拆批，单次 HTTP 超时 45 秒；全部成功后才原子提交断点。普通文件按字节偏移续读，zstd 按解压后的偏移续读，有变化的 SQLite 会话重新扫描并幂等入库。恢复空数据库时，先停采集端，再把 state.json 移走后重启以全量重放；不要在节点间共享 state.json。
 - **统计**：日、月按 Hub 时区切分。命中率 = 缓存读 ÷（输入 + 缓存读 + 缓存写）。额度使用所有节点的最新快照，额度卡不受节点筛选影响。未知价格显示「待定价」，汇总只包含已知费用；等价估算未计入订阅折扣、上下文阶梯价或缓存时长差异。
 - **价表**：启动时及每 24 小时拉取 LiteLLM 基准价并重算，下载失败时保留数据库中的缓存；缺失的缓存单价回退到输入价。`pricing_overrides.json` 只用于初始化缺失的本地条目（默认把 Gemini 内部变体等映射到相应基础型号）。定价管理页可按精确模型 ID 设置别名或四项美元单价，保存即重算全部历史。
 - **DeepSeek 峰谷**：Flash / V4 Pro 使用指定的谷价，未指定的缓存写按未命中价计。周末（含调休后的周末）均为谷时；工作日 UTC 01:00–04:00、06:00–10:00（左闭右开）排除中国法定节假日后按双倍计费。日历库超出覆盖年份时无法判断的时段标记为待定价，更新 chinese-calendar 后重算即可。节省率 = 谷时节省金额 ÷ 全部峰谷事件按峰价计算的费用。
-- **备份**：项目名、机器名与会话 ID 属于私有数据。请使用 SQLite 在线备份，或停服后复制整个 `runtime/` 目录。
+- **备份**：项目名、机器名、会话 ID 与账号信息属于私有数据。请使用 SQLite 在线备份，或停服后复制整个 `runtime/` 目录。
 
 ## API
 
+除下面注明的公开入口外，所有接口都需要登录：浏览器用会话 Cookie（写请求另需 `X-Requested-With: kedu` 请求头），脚本可用 `Authorization: Bearer <API_KEY>`（等同管理员）。未登录返回 401，权限不足返回 403。所有数据都按当前用户过滤。
+
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/summary` | 全局汇总，可选 `tool`、`machine_id`、`model` |
-| `GET /api/nodes` | 节点心跳与状态 |
+| `POST /api/auth/login` · `POST /api/auth/logout` | 登录（`username`、`password`，下发 30 天的会话 Cookie）与退出；公开入口，需要 `X-Requested-With` 请求头，登录按来源与用户名限速 |
+| `POST /api/auth/register` | 邀请码注册（`invite_code`、`username`、可选 `display_name`、`password`），成功后直接登录；邀请码无效、已用或过期返回 400，用户名已存在返回 409 |
+| `GET /api/auth/me` | 当前用户；管理员仍在使用初始密码时 `initial_password` 为 true |
+| `POST /api/account/profile` | 修改昵称、`show_in_leaderboard`、`share_roi` |
+| `POST /api/account/password` | `current_password`、`new_password`；成功后其他会话失效 |
+| `GET /api/account/token` · `POST /api/account/token` | 查看 / 重置自己的采集令牌 |
+| `GET /api/admin/users` | 用户列表与每人的记录数、节点数、最近心跳（仅管理员） |
+| `GET /api/admin/invites` · `POST /api/admin/invites` · `DELETE /api/admin/invites/{code}` | 邀请码列表、生成（可选 `expires_days`，1–90 或 null 不过期）、作废未使用的邀请码（仅管理员） |
+| `GET /api/summary` | 汇总，可选 `tool`、`machine_id`、`model` |
+| `GET /api/nodes` | 自己的节点心跳与状态 |
 | `GET /api/sessions` | 会话聚合，可选 `tool`、`machine_id`、`model`；带 `session_id` 时返回逐轮记录 |
 | `GET /api/tools/{tool}/detail` | 单工具详情（今日 / 本周 / 本月 / 累计、实时额度、本订阅月），可选 `machine_id` |
-| `GET /api/tools/{tool}/subscription` | 刷新日、档位历史、全部历史订阅月、横评行，以及 `granular`（5h 按天 / 周按周的序列、窗口明细与趋势）和 `rules`（估算与异常判定阈值）；反向代理白名单内的入口 |
+| `GET /api/tools/{tool}/subscription` | 刷新日、档位历史、全部历史订阅月、横评行，以及 `granular`（5h 按天 / 周按周的序列、窗口明细与趋势）和 `rules`（估算与异常判定阈值） |
 | `POST /api/tools/{tool}/subscription` | `{"day": 15}` 修改刷新日；`{"plan": {...}}` 新增档位；`{"delete_plan": 3}` 删除档位；可组合提交 |
-| `GET /api/tools/{tool}/history` | 与上面的 GET 相同，供直连调用 |
+| `GET /api/tools/{tool}/history` | 与上面的 GET 相同 |
 | `GET /api/subscriptions` · `POST /api/subscriptions` · `DELETE /api/subscriptions/{id}` | 档位记录的查询、新增和删除。`POST` 需要 `tool`、`plan_name`、`monthly_fee_usd`、`effective_from`，可选 `note` |
 | `GET /api/compare/subscriptions` | 四个工具的订阅性价比横评 |
-| `GET /api/pricing` · `POST /api/pricing` | 价表与本地覆盖 |
-| `POST /api/recalculate` · `POST /api/refresh` | 重算历史费用；请求各节点刷新额度（5 分钟冷却）。均接受空 JSON 对象 |
-| `GET /api/leaderboard` | 联机配置与某月榜单，可选 `month=YYYY-MM`、`sort=cost\|roi\|tokens`、`tool=all\|codex\|…`；返回名次、与第一名和与自己的差额 |
-| `POST /api/leaderboard/config` | 修改昵称、模式（`host` / `client`）、房间地址与密钥、同步间隔、是否公开月费与回本倍数；`{"regenerate_token": true}` 重置房间密钥，`{"sync_now": true}` 立即同步，`{"remove_peer": "…"}` 房主移除成员 |
-| `DELETE /api/leaderboard/entries/{peer_id}` | 房主移除成员（直连使用） |
-| `GET /api/leaderboard/public` | **只读观看入口，只认请求头 `X-Room-Token`**，不需要 API_KEY。参数同 `GET /api/leaderboard`；只返回昵称、名次、月度美金与 Token、各工具美金与 Token、回本倍数和更新时间，不含成员标识、月费和任何配置。房间未开启返回 404，密钥错误返回 401，与同步入口分别限速 |
+| `GET /api/pricing` · `POST /api/pricing` | 全局价表与本地覆盖；`editable` 表示当前用户能否修改。`POST` 仅管理员 |
+| `POST /api/recalculate` · `POST /api/refresh` | 按价表重算全站历史费用（仅管理员）；请求自己的各节点刷新额度（5 分钟冷却）。均接受空 JSON 对象 |
+| `GET /api/leaderboard` | 站内榜单，可选 `month=YYYY-MM`、`sort=cost\|roi\|tokens`、`tool=all\|codex\|…`；返回名次、与第一名和与自己的差额、`me`（自己的上榜设置），管理员另有 `board`（观看链接状态与密钥） |
+| `POST /api/leaderboard/config` | 仅管理员：`{"enabled": true}` 开关好友观看链接，`{"regenerate_token": true}` 更换观看密钥 |
+| `GET /api/leaderboard/public` | **公开的只读观看入口，只认请求头 `X-Room-Token`**（观看密钥）。参数同 `GET /api/leaderboard`；只返回与站内相同的脱敏字段，不含「我」与任何配置。未开启返回 404，密钥错误返回 401，按来源限速 |
 | `GET /board` | 只读榜单页面（与主界面同一份 `index.html`） |
-| `POST /api/leaderboard/sync` | **联机入口，只认房间密钥**（`X-Room-Token` 或 `Authorization: Bearer <房间密钥>`），不接受也不需要 API_KEY。接收成员的月度汇总并返回同月份的整个房间榜单 |
-| `POST /api/ingest` | 采集端上报（仅内网直连使用）。事件可带 `duration_ms`（非法值按空处理）；`durations` 列表只给已入库且耗时为空的轮次补值 |
+| `POST /api/ingest` | 采集端上报，只认 `Authorization: Bearer <个人采集令牌>`（或 `API_KEY`），不接受会话 Cookie；采集令牌访问其他接口返回 403。事件可带 `duration_ms`（非法值按空处理）；`durations` 列表只给已入库且耗时为空的轮次补值 |
 
-`tool` 取值为 `codex`、`claude_code`、`deepseek_harness`、`antigravity`。启用鉴权时，除 `/api/leaderboard/sync` 与 `/api/leaderboard/public` 外的所有 API 请求都必须携带 Bearer 密钥。`/api/summary` 与 `/api/tools/{tool}/detail` 的 `speed` 字段是按模型的速率统计。
+`tool` 取值为 `codex`、`claude_code`、`deepseek_harness`、`antigravity`。`/api/summary` 与 `/api/tools/{tool}/detail` 的 `speed` 字段是按模型的速率统计。
 
 ## 前端开发
 
 ```bash
 cd frontend
 npm ci
-npm run dev      # 默认把 ./api 代理到 http://127.0.0.1:18765，可用 KEDU_HUB、KEDU_API_KEY 覆盖
+npm run dev      # 默认把 ./api 代理到 http://127.0.0.1:18765，可用 KEDU_HUB 覆盖；设置 KEDU_API_KEY 时以管理员身份免登录调试
 npm run build    # 类型检查后覆盖 static/，重启 Hub 即生效
 ```
 
@@ -321,7 +363,7 @@ npm run build    # 类型检查后覆盖 static/，重启 Hub 即生效
 .venv/bin/python -m pytest -q
 ```
 
-测试使用脱敏的临时文件和独立数据库，覆盖采集解析、上报去重、额度窗口、订阅月边界与夏令时、档位生效日期匹配、跨档位归一化、环比与疑似削减判定，以及前端构建产物契约。实际采集时请勿与常驻采集端并发运行 `collector.py --once`。
+测试使用脱敏的临时文件和独立数据库，覆盖旧库迁移与自动备份、登录会话与防跨站请求、邀请码注册与防重复使用、多用户数据隔离、采集令牌权限、管理员权限、站内排行榜与隐私开关、采集解析、上报去重、额度窗口、订阅月边界与夏令时、档位生效日期匹配、跨档位归一化、环比与疑似削减判定，以及前端构建产物契约。实际采集时请勿与常驻采集端并发运行 `collector.py --once`。
 
 ## 许可证与声明
 

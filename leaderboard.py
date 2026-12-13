@@ -1,66 +1,27 @@
-"""联机排行榜：脱敏的月度汇总、房间同步载荷校验与排名（纯函数，不读写数据库）。
+"""站内排行榜：月度脱敏汇总的构造与排名（纯函数，不读写数据库）。
 
-联机只交换聚合后的月度数值：成员标识、昵称、月份、等效美金、Token、各工具的美金与 Token、
-月费与回本倍数（可关闭）。载荷模型禁止任何额外字段，项目名、路径、会话 ID、主机名和明细日志
-都无法夹带进来。
+榜单只出现聚合后的月度数值：昵称、等效美金、Token、各工具的美金与 Token、回本倍数（可关闭）与最后活跃时间。
+项目名、会话 ID、主机名和任何明细都不会进入榜单。
 """
 
 import re
 import secrets
 from datetime import UTC, date, datetime
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
-from pydantic import (
-    AfterValidator,
-    AwareDatetime,
-    BaseModel,
-    ConfigDict,
-    Field,
-    StringConstraints,
-    model_validator,
-)
+from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
 
 TOOLS = ("codex", "claude_code", "deepseek_harness", "antigravity")
 Tool = Literal["codex", "claude_code", "deepseek_harness", "antigravity"]
 Sort = Literal["cost", "roi", "tokens"]
-Mode = Literal["host", "client"]
 
-MAX_BODY = 16 * 1024  # 单次同步请求体上限
-MAX_MONTHS = 3  # 一次同步最多携带的月份
-PUSH_MONTHS = 3  # 加入模式每次推送：当月及之前 2 个月
-MAX_PEERS = 50  # 房间成员上限（含房主）
-HISTORY_MONTHS = 12  # 房间接受的最早月份（相对房主当月）
-DEFAULT_INTERVAL = 300
-SYNC_PATH = "/api/leaderboard/sync"
+HISTORY_MONTHS = 12  # 榜单可回看的月份数（含当月）
 
-PUBLIC_FIELDS = (
-    "peer_id",
-    "display_name",
-    "month",
-    "total_cost_usd",
-    "total_tokens",
-    "by_tool",
-    "monthly_fee_usd",
-    "roi",
-    "updated_at",
-)
-
-PEER_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
 TOKEN_PATTERN = r"^[A-Za-z0-9_-]{16,128}$"
 MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
 CONTROL = re.compile(
     "[\\x00-\\x1f\\x7f-\\x9f\\u200b-\\u200f\\u2028-\\u202e\\u2066-\\u2069]"
 )
-
-Money = Annotated[float, Field(ge=0, le=1e7, allow_inf_nan=False)]
-Ratio = Annotated[float, Field(ge=0, le=1e5, allow_inf_nan=False)]
-Count = Annotated[int, Field(ge=0, le=10**13)]
-PeerId = Annotated[str, StringConstraints(pattern=PEER_PATTERN)]
-Month = Annotated[str, StringConstraints(pattern=MONTH_PATTERN)]
-RoomToken = Annotated[
-    str, StringConstraints(strip_whitespace=True, pattern=TOKEN_PATTERN)
-]
 
 
 def clean_name(v: str) -> str:
@@ -76,95 +37,16 @@ Name = Annotated[
 ]
 
 
-class ToolUsage(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    cost_usd: Money
-    tokens: Count
+class BoardConfigIn(BaseModel):
+    """管理员设置「好友免登录观看链接」：开关与重置观看密钥。"""
 
-
-class PeerMonth(BaseModel):
-    """一名成员一个自然月的脱敏汇总，也是联机载荷里唯一允许出现的记录形状。"""
-
-    model_config = ConfigDict(extra="forbid")
-    peer_id: PeerId
-    display_name: Name
-    month: Month
-    total_cost_usd: Money
-    total_tokens: Count
-    by_tool: dict[Tool, ToolUsage] = {}
-    monthly_fee_usd: Ratio | None = None
-    roi: Ratio | None = None
-    updated_at: AwareDatetime
-
-
-class SyncIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    entries: list[PeerMonth] = Field(min_length=1, max_length=MAX_MONTHS)
-
-    @model_validator(mode="after")
-    def one_peer(self):
-        if len({e.peer_id for e in self.entries}) != 1:
-            raise ValueError("一次同步只能包含同一名成员")
-        if len({e.month for e in self.entries}) != len(self.entries):
-            raise ValueError("月份不能重复")
-        return self
-
-
-def is_month(v) -> bool:
-    return isinstance(v, str) and re.fullmatch(MONTH_PATTERN, v) is not None
-
-
-def parse_sync(data) -> SyncIn:
-    """同时接受 {"entries": [...]} 与单条记录。"""
-    if isinstance(data, dict) and "entries" not in data:
-        data = {"entries": [data]}
-    return SyncIn.model_validate(data)
-
-
-def check_url(v: str) -> str:
-    v = v.strip()
-    if not v:
-        return ""
-    u = urlsplit(v)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise ValueError("房间地址需以 http:// 或 https:// 开头")
-    if u.username or u.password or u.query or u.fragment:
-        raise ValueError("房间地址不能包含账号、查询参数或锚点")
-    return v.rstrip("/")
-
-
-def sync_url(base: str) -> str:
-    base = base.rstrip("/")
-    return base if base.endswith(SYNC_PATH) else base + SYNC_PATH
-
-
-class ConfigIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool | None = None
-    mode: Mode | None = None
-    display_name: Name | None = None
-    room_token: RoomToken | None = None
     regenerate_token: bool = False
-    remote_hub_url: (
-        Annotated[str, StringConstraints(max_length=300), AfterValidator(check_url)]
-        | None
-    ) = None
-    sync_interval_sec: Annotated[int, Field(ge=60, le=86400)] | None = None
-    share_roi: bool | None = None
-    sync_now: bool = False
-    remove_peer: PeerId | None = None
-
-
-def new_peer_id() -> str:
-    return secrets.token_urlsafe(12)
 
 
 def new_token() -> str:
     return secrets.token_urlsafe(24)
-
-
-def default_name(peer_id: str) -> str:
-    return "玩家 " + re.sub(r"[^A-Za-z0-9]", "", peer_id)[:4].upper()
 
 
 # ---------- 月份 ----------
@@ -180,21 +62,12 @@ def shift(month: str, n: int) -> str:
     return f"{k // 12:04d}-{k % 12 + 1:02d}"
 
 
-def recent(month: str, n: int) -> list[str]:
-    return [shift(month, -i) for i in range(n)]
-
-
 def month_start(month: str, tz) -> datetime:
     y, m = map(int, month.split("-"))
     return datetime(y, m, 1, tzinfo=tz)
 
 
-def accepts(month: str, current: str) -> bool:
-    """房主只接受最近 12 个月到下个月（时区差）之间的月份。"""
-    return shift(current, -HISTORY_MONTHS) <= month <= shift(current, 1)
-
-
-# ---------- 本机汇总 ----------
+# ---------- 月度汇总 ----------
 
 
 def build_entry(peer_id, display_name, month, usage, fees, share_roi, now) -> dict:
@@ -220,16 +93,6 @@ def build_entry(peer_id, display_name, month, usage, fees, share_roi, now) -> di
         "roi": round(paid_cost / fee, 4) if share_roi and fee > 0 else None,
         "updated_at": now.astimezone(UTC).isoformat(timespec="seconds"),
     }
-
-
-def public(e) -> dict:
-    """联机载荷只含这些字段。"""
-    out = {k: e[k] for k in PUBLIC_FIELDS}
-    out["by_tool"] = {
-        t: {"cost_usd": v["cost_usd"], "tokens": v["tokens"]}
-        for t, v in e["by_tool"].items()
-    }
-    return out
 
 
 # ---------- 排名 ----------

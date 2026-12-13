@@ -1,19 +1,20 @@
 import { useEffect } from "preact/hooks";
-import { authRequired } from "./lib/api";
+import { loadSession, session } from "./lib/api";
 import { pollNodes, route, startClock } from "./lib/store";
-import { AuthDialog } from "./components/AuthDialog";
 import { Header, MobileTabBar } from "./components/Header";
+import { LogoMark } from "./components/icons";
+import { Login } from "./components/Login";
 import { Toaster } from "./components/toast";
+import { InitialPasswordBanner } from "./components/UserMenu";
 import { Overview } from "./pages/Overview";
 import { DetailPage } from "./pages/Detail";
 import { Sessions } from "./pages/Sessions";
 import { Pricing } from "./pages/Pricing";
 import { Leaderboard } from "./pages/Leaderboard";
 
-export function App() {
+function Dashboard() {
   useEffect(() => {
-    startClock();
-    const blocked = () => authRequired.peek();
+    const blocked = () => !session.peek();
     void pollNodes(blocked);
     const id = window.setInterval(() => void pollNodes(blocked), 15_000);
     const onVisible = () => void pollNodes(blocked);
@@ -24,18 +25,13 @@ export function App() {
     };
   }, []);
 
-  // 输入密钥后立即补一次心跳
-  const auth = authRequired.value;
-  useEffect(() => {
-    if (!auth) void pollNodes(() => false);
-  }, [auth]);
-
   const r = route.value;
   return (
     <>
       <div class="backdrop" aria-hidden="true" />
       <Header />
       <main class="mx-auto max-w-[1320px] px-4 pb-28 sm:px-6 md:pb-14 lg:px-8">
+        <InitialPasswordBanner />
         <div key={r.page} class="anim-fade-up">
           {r.page === "overview" && <Overview />}
           {r.page === "detail" && <DetailPage tool={r.tool} />}
@@ -49,8 +45,31 @@ export function App() {
         </footer>
       </main>
       <MobileTabBar />
+    </>
+  );
+}
+
+export function App() {
+  useEffect(() => {
+    startClock();
+    void loadSession();
+  }, []);
+
+  const user = session.value;
+  return (
+    <>
+      {user === undefined ? (
+        <div class="grid min-h-dvh place-items-center" aria-busy="true" aria-label="正在确认登录状态">
+          <span class="animate-pulse">
+            <LogoMark size={40} />
+          </span>
+        </div>
+      ) : user === null ? (
+        <Login />
+      ) : (
+        <Dashboard key={user.id} />
+      )}
       <Toaster />
-      <AuthDialog />
     </>
   );
 }
