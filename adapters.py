@@ -3,24 +3,45 @@
 import io
 import json
 import os
+import re
 import sqlite3
+import sys
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
 
 import zstandard
+
+UTC = timezone.utc  # noqa: UP017 - 采集端需兼容 Python 3.10
 
 
 def is_auto_review(model: str | None) -> bool:
     return (model or "").casefold() == "codex-auto-review"
 
 
+_FRACTION = re.compile(r"\.(\d+)")
+
+
+def compat_iso(text):
+    """把 3.11 才支持的 ISO 写法（结尾 Z、非 3/6 位小数秒）改写成 Python 3.10 也能解析的形式。"""
+    text = text.strip()
+    if text[-1:] in "Zz":
+        text = text[:-1] + "+00:00"
+    return _FRACTION.sub(lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
+
+
+def parse_iso(text):
+    if sys.version_info >= (3, 11):  # noqa: UP036 - 采集端需兼容 Python 3.10
+        return datetime.fromisoformat(text)
+    return datetime.fromisoformat(compat_iso(text))
+
+
 def iso(t):
     if isinstance(t, (float, int)):
         t = datetime.fromtimestamp(t / 1000 if t > 1e11 else t, UTC)
     elif isinstance(t, str):
-        t = datetime.fromisoformat(t)
+        t = parse_iso(t)
     if t.tzinfo is None:
         raise ValueError("Timezone required")
     return t.astimezone(UTC).isoformat(timespec="microseconds")
@@ -37,8 +58,8 @@ def epoch(t):
     if isinstance(t, (int, float)):
         return t / 1000 if t > 1e11 else float(t)
     try:
-        d = datetime.fromisoformat(t)
-    except (TypeError, ValueError):
+        d = parse_iso(t)
+    except (TypeError, ValueError, AttributeError):
         return None
     return d.timestamp() if d.tzinfo else None
 

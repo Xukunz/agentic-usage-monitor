@@ -138,6 +138,25 @@ export const serverNow = computed(() => now.value + clockOffset.value);
 export const nodes = signal<NodeInfo[]>([]);
 export const nodesStale = signal(false);
 export const nodesLoaded = signal(false);
+/** Hub 托管的最新采集端版本（来自 /api/nodes） */
+export const collectorLatest = signal<string | null>(null);
+
+function versionParts(v: string) {
+  return v.split(/[.+-]/).map((x) => (/^\d+$/.test(x) ? Number(x) : 0));
+}
+
+/** 节点的采集端是否落后于 Hub 托管的版本；旧版采集端不上报版本号，视为需要升级 */
+export function collectorOutdated(version: string | null | undefined, latest: string | null) {
+  if (!latest) return false;
+  if (!version) return true;
+  const a = versionParts(version);
+  const b = versionParts(latest);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d) return d < 0;
+  }
+  return false;
+}
 let lastNodeTime = 0;
 
 export function ingestNodes(list: NodeInfo[] | undefined, serverTime: string | undefined) {
@@ -166,6 +185,7 @@ export async function pollNodes(blocked: () => boolean) {
   try {
     const r = await api<NodesResponse>("nodes");
     ingestNodes(r.nodes, r.server_time);
+    if (r.collector_latest) collectorLatest.value = r.collector_latest;
     nodesStale.value = false;
   } catch {
     nodesStale.value = true;

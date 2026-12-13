@@ -1,12 +1,13 @@
 import { signal } from "@preact/signals";
-import { ChevronDown, Eye, EyeOff, KeyRound, LogOut, Monitor, Plug, RefreshCw, Settings2, ShieldCheck, Terminal, Ticket, Trash2, UserCog, Users } from "lucide-preact";
+import { ChevronDown, CircleArrowUp, Eye, EyeOff, KeyRound, LogOut, Monitor, Plug, RefreshCw, Settings2, ShieldCheck, Terminal, Ticket, Trash2, UserCog, Users } from "lucide-preact";
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, ApiError, del, initialPassword, logout, session } from "../lib/api";
 import { fmtFullDateTime, fmtInt } from "../lib/format";
 import { invalidateAll } from "../lib/query";
-import { timezone } from "../lib/store";
+import { collectorLatest, collectorOutdated, nodes, timezone } from "../lib/store";
 import type { AdminUser, Invite, InviteStatus, User } from "../lib/types";
+import { OsIcon } from "./icons";
 import { registerLink } from "./Login";
 import { toast } from "./toast";
 import { Ago, CloseButton, CopyButton, Drawer, Empty, ErrorState, Field, Popover, Seg, Skeleton, Spinner, Toggle, copyText, type SegOption } from "./ui";
@@ -66,10 +67,10 @@ function Section({ title, aside, children }: { title: string; aside?: ComponentC
   );
 }
 
-function Code({ text, copy, what, preview }: { text: string; copy?: string; what: string; preview?: string }) {
+function Code({ text, copy, what, preview, wrap }: { text: string; copy?: string; what: string; preview?: string; wrap?: boolean }) {
   return (
     <div class="group relative">
-      <pre class="m-0 overflow-x-auto rounded-lg border border-line bg-surface-2 px-3 py-2.5 pr-20 font-mono text-[12px] leading-relaxed whitespace-pre text-ink-2">{text}</pre>
+      <pre class={`m-0 overflow-x-auto rounded-lg border border-line bg-surface-2 px-3 py-2.5 pr-20 font-mono text-[12px] leading-relaxed text-ink-2 ${wrap ? "break-all whitespace-pre-wrap" : "whitespace-pre"}`}>{text}</pre>
       <div class="absolute top-1.5 right-1.5">
         <CopyButton text={copy ?? text} what={what} preview={preview ?? text} />
       </div>
@@ -91,8 +92,21 @@ function Step({ n, children }: { n: number; children: ComponentChildren }) {
 type Os = "windows" | "linux";
 const OS_OPTIONS: SegOption<Os>[] = [
   { value: "windows", label: "Windows", icon: <Monitor size={13} /> },
-  { value: "linux", label: "Linux", icon: <Terminal size={13} /> },
+  { value: "linux", label: "Linux / macOS", icon: <Terminal size={13} /> },
 ];
+
+/** 抽屉打开时默认展示的系统；节点弹窗的「有新版本」会按节点系统预先设好 */
+export const collectorOs = signal<Os | null>(null);
+
+/** 一键安装 / 升级命令（与 Hub 的 /api/collector/install.ps1、install.sh 对应） */
+export function collectorCommands(base: string, token?: string) {
+  const ps = `& ([scriptblock]::Create((irm '${base}/api/collector/install.ps1')))`;
+  const sh = `curl -fsSL ${base}/api/collector/install.sh | bash`;
+  return {
+    windows: { install: token ? `${ps} -Token ${token}` : ps, upgrade: `${ps} -Upgrade` },
+    linux: { install: token ? `${sh} -s -- --token ${token}` : sh, upgrade: `${sh} -s -- --upgrade` },
+  };
+}
 
 function CollectorPanel({ onClose }: { onClose: () => void }) {
   const [token, setToken] = useState<string | null>(null);
@@ -100,8 +114,11 @@ function CollectorPanel({ onClose }: { onClose: () => void }) {
   const [show, setShow] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [os, setOs] = useState<Os>(/Windows/i.test(navigator.userAgent) ? "windows" : "linux");
+  const [withToken, setWithToken] = useState(false);
+  const [os, setOs] = useState<Os>(collectorOs.peek() ?? (/Windows/i.test(navigator.userAgent) ? "windows" : "linux"));
   const base = hubBase();
+  const latest = collectorLatest.value;
+  const myNodes = nodes.value.filter((n) => n.last_seen_at);
 
   const load = () => {
     setError(null);
@@ -110,6 +127,7 @@ function CollectorPanel({ onClose }: { onClose: () => void }) {
       .catch((ex) => setError(ex as Error));
   };
   useEffect(load, []);
+  useEffect(() => () => void (collectorOs.value = null), []);
 
   async function reset() {
     setBusy(true);
@@ -128,9 +146,9 @@ function CollectorPanel({ onClose }: { onClose: () => void }) {
 
   const t = token ?? "";
   const shown = show ? t : mask(t);
-  const installCmd = `powershell -ExecutionPolicy Bypass -File deploy\\install.ps1 -Hub ${base}`;
-  const winJson = (tok: string) => JSON.stringify({ HUB_URL: base, MACHINE_ID: "my-pc", INGEST_TOKEN: tok }, null, 2);
-  const linuxEnv = (tok: string) => `HUB_URL=${base}\nMACHINE_ID=my-linux\nSYNC_SECONDS=60\nINGEST_TOKEN=${tok}`;
+  const real = collectorCommands(base, withToken && t ? t : undefined)[os];
+  const masked = collectorCommands(base, withToken && t ? mask(t) : undefined)[os];
+  const envText = (tok: string) => `HUB_URL=${base}\nMACHINE_ID=${os === "windows" ? "my-pc" : "my-linux"}\nINGEST_TOKEN=${tok}\nSYNC_SECONDS=60`;
 
   return (
     <>
@@ -173,49 +191,72 @@ function CollectorPanel({ onClose }: { onClose: () => void }) {
             </>
           )}
         </Section>
-        <Section title="Hub 地址">
-          <Code text={base} what="Hub 地址" />
+        <Section title="首次安装 · 复制即用" aside={<Seg<Os> label="操作系统" value={os} onChange={setOs} options={OS_OPTIONS} />}>
+          <ol class="m-0 grid list-none grid-cols-1 gap-3 p-0">
+            <Step n={1}>
+              {os === "windows" ? (
+                <>
+                  在要采集的电脑上打开 <b class="font-medium text-ink">PowerShell</b>（开始菜单搜索即可，无需管理员），粘贴运行：
+                </>
+              ) : (
+                <>在要采集的 Linux / macOS 电脑上打开终端，粘贴运行：</>
+              )}
+              <div class="mt-1.5">
+                <Code wrap text={masked.install} copy={real.install} what={os === "windows" ? "PowerShell 安装命令" : "安装命令"} preview={masked.install} />
+              </div>
+              <div class="mt-2">
+                <Toggle on={withToken} onChange={setWithToken} disabled={!t}>
+                  命令中包含我的令牌
+                </Toggle>
+              </div>
+            </Step>
+            <Step n={2}>
+              {withToken ? "无需再输入任何内容。" : "按提示粘贴上面的采集令牌（输入时不显示）并回车。"}
+              节点名默认用电脑名，可在命令末尾加 <code class="chip-mono">{os === "windows" ? "-NodeName 名字" : "--node-name 名字"}</code> 修改。
+            </Step>
+            <Step n={3}>
+              {os === "windows"
+                ? "脚本会自动检测 Python 3.10+（没有时可一键用 winget 安装）、创建独立环境、注册登录后自动运行的后台任务（不弹黑框），并立刻验证首次上报。"
+                : "脚本会自动检测 Python 3.10+、创建独立环境，并注册 systemd --user（macOS 为 launchd）开机自启服务，立刻验证首次上报。"}
+              约一分钟后顶栏会出现这台电脑的节点。
+            </Step>
+          </ol>
         </Section>
-        <Section title="配置步骤" aside={<Seg<Os> label="操作系统" value={os} onChange={setOs} options={OS_OPTIONS} />}>
-          {os === "windows" ? (
-            <ol class="m-0 grid list-none grid-cols-1 gap-3 p-0">
-              <Step n={1}>
-                安装 Python 3.11 或更新版本，把本项目源码放到这台电脑上（<code class="chip-mono">git clone</code> 或下载 ZIP 解压）。
-              </Step>
-              <Step n={2}>
-                在项目目录打开 PowerShell，运行（也可以双击 <code class="chip-mono">deploy\install.bat</code> 后按提示填写 Hub 地址）：
-                <div class="mt-1.5">
-                  <Code text={installCmd} what="安装命令" />
-                </div>
-              </Step>
-              <Step n={3}>按提示粘贴上面的采集令牌（输入时不显示）并回车；机器名直接回车使用电脑名。</Step>
-              <Step n={4}>脚本会创建登录后自动运行的计划任务。约一分钟后，顶栏就会出现这台电脑的节点；日志在 runtime\collector.log。</Step>
-            </ol>
-          ) : (
-            <ol class="m-0 grid list-none grid-cols-1 gap-3 p-0">
-              <Step n={1}>
-                把下面的内容保存为 <code class="chip-mono">~/.config/llm-monitor/collector.env</code>（权限 600）：
-                <div class="mt-1.5">
-                  <Code text={linuxEnv(show ? t : mask(t))} copy={linuxEnv(t)} what="采集端配置" preview={linuxEnv(mask(t))} />
-                </div>
-              </Step>
-              <Step n={2}>
-                安装依赖后启用用户服务 <code class="chip-mono">deploy/llm-collector.service</code>，或手动运行：
-                <div class="mt-1.5">
-                  <Code text="set -a && . ~/.config/llm-monitor/collector.env && set +a && python3 collector.py" what="运行命令" />
-                </div>
-              </Step>
-            </ol>
+        <Section title="已有设备 · 一键升级" aside={latest ? <span class="chip-mono text-ink-3">最新 v{latest}</span> : undefined}>
+          <Code wrap text={real.upgrade} what={os === "windows" ? "PowerShell 升级命令" : "升级命令"} />
+          <p class="m-0 mt-2 text-[12px] leading-relaxed text-ink-3">
+            自动读取本机已有配置，无需重填令牌：停止采集 → 下载并校验新版代码 → 只覆盖代码（保留配置与采集进度）→ 增量回填历史耗时与额度 → 重新启动。
+            {os === "windows" && "用旧版 install.ps1 安装的节点同样适用。"}
+          </p>
+          {myNodes.length > 0 && (
+            <ul class="m-0 mt-3 grid list-none gap-1.5 p-0">
+              {myNodes.map((n) => {
+                const old = collectorOutdated(n.collector_version, latest);
+                return (
+                  <li class="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-[12px]">
+                    <OsIcon os={n.os} size={13} />
+                    <span class="min-w-0 flex-1 truncate font-medium">{n.display_name}</span>
+                    <span class="chip-mono text-ink-3">{n.collector_version ? `v${n.collector_version}` : "旧版"}</span>
+                    {old ? (
+                      <span class="chip tone-info">
+                        <CircleArrowUp size={12} /> 有新版本
+                      </span>
+                    ) : (
+                      <span class="chip tone-good">已是最新</span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
           )}
         </Section>
-        {os === "windows" && (
-          <Section title="手动配置（可选）">
-            <p class="m-0 mb-2 text-[12px] leading-relaxed text-ink-3">
-              不用安装脚本时，把下面的内容保存为项目目录下的 <code class="chip-mono">runtime\windows.json</code>，再运行 <code class="chip-mono">.venv\Scripts\python.exe collector.py</code>。
-            </p>
-            <Code text={winJson(show ? t : mask(t))} copy={winJson(t)} what="windows.json" preview={winJson(mask(t))} />
-          </Section>
-        )}
+        <Section title="手动配置（可选）">
+          <p class="m-0 mb-2 text-[12px] leading-relaxed text-ink-3">
+            不用一键脚本时：下载 <a class="underline decoration-line-3 underline-offset-2 hover:text-ink" href={`${base}/api/collector/bundle.zip`}>采集端代码包</a>，解压后把下面的内容保存为同目录的{" "}
+            <code class="chip-mono">.env</code>，安装 <code class="chip-mono">requirements-collector.txt</code> 后运行 <code class="chip-mono">python collector.py</code>。
+          </p>
+          <Code text={envText(show ? t : mask(t))} copy={envText(t)} what=".env 配置" preview={envText(mask(t))} />
+        </Section>
       </div>
     </>
   );

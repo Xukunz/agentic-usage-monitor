@@ -1,7 +1,9 @@
-import { Layers, LayoutDashboard, ListTree, Moon, Sun, Tags, Trophy, WifiOff, type LucideIcon } from "lucide-preact";
+import { CircleArrowUp, Layers, LayoutDashboard, ListTree, Moon, Sun, Tags, Trophy, WifiOff, type LucideIcon } from "lucide-preact";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { fmtAgoShort, fmtFullDateTime, fmtInt } from "../lib/format";
 import {
+  collectorLatest,
+  collectorOutdated,
   liveStatus,
   navigate,
   nodes,
@@ -17,7 +19,7 @@ import {
 import type { NodeInfo, NodeStatus } from "../lib/types";
 import { LogoMark, OsIcon } from "./icons";
 import { Popover } from "./ui";
-import { UserMenu } from "./UserMenu";
+import { accountPanel, collectorOs, UserMenu } from "./UserMenu";
 
 export const NAV: { page: Page; label: string; icon: LucideIcon }[] = [
   { page: "overview", label: "用量概览", icon: LayoutDashboard },
@@ -101,9 +103,17 @@ export function MobileTabBar() {
 
 /* ───────────── 节点状态 ───────────── */
 
+/** 打开「接入采集端」抽屉，并按节点系统切到对应的升级命令 */
+function openUpgrade(n: NodeInfo) {
+  collectorOs.value = /windows/i.test(n.os ?? "") ? "windows" : "linux";
+  accountPanel.value = "collector";
+}
+
 function NodeDetails({ n }: { n: NodeInfo }) {
   const tz = timezone.value;
   const { status, age } = liveStatus(n, serverNow.value);
+  const latest = collectorLatest.value;
+  const outdated = !!n.last_seen_at && collectorOutdated(n.collector_version, latest);
   const rows: [string, string][] = [
     ["节点 ID", n.machine_id],
     ["系统", n.os || "—"],
@@ -112,6 +122,7 @@ function NodeDetails({ n }: { n: NodeInfo }) {
     ["上次同步", `${fmtInt(n.last_sync_count)} 条`],
     ["累计入库", `${fmtInt(n.event_count)} 条`],
     ["采集间隔", `${n.sync_seconds} 秒`],
+    ["采集端版本", n.collector_version ? `v${n.collector_version}` : n.last_seen_at ? "旧版（未上报版本）" : "—"],
   ];
   return (
     <div class="w-[290px] p-3.5">
@@ -136,6 +147,18 @@ function NodeDetails({ n }: { n: NodeInfo }) {
           </div>
         ))}
       </dl>
+      {outdated && (
+        <button
+          type="button"
+          class="mt-2.5 flex w-full items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-2 text-left text-[12px] transition-colors hover:border-line-2 hover:bg-surface"
+          onClick={() => openUpgrade(n)}
+        >
+          <span class="chip tone-info flex-none">
+            <CircleArrowUp size={12} /> 有新版本
+          </span>
+          <span class="min-w-0 flex-1 text-ink-3">v{latest} 可用，点此复制一键升级命令</span>
+        </button>
+      )}
       <p class="m-0 mt-2.5 text-[11.5px] leading-relaxed text-ink-3">
         心跳距今 &lt; {n.normal_seconds} 秒为正常，超过 {n.offline_seconds} 秒或从未上报为离线。
       </p>
@@ -186,6 +209,9 @@ function NodePill({ n, compact }: { n: NodeInfo; compact: boolean }) {
         <OsIcon os={n.os} size={13} />
         <span class="dot" data-s={status} data-live={status === "online" ? "" : undefined} />
         <span class="max-w-[120px] truncate font-medium">{n.display_name}</span>
+        {n.last_seen_at && collectorOutdated(n.collector_version, collectorLatest.value) && (
+          <CircleArrowUp size={12} class="flex-none text-info" aria-label="采集端有新版本" />
+        )}
         {!compact && (
           <span class="text-ink-3">{age == null ? "未接入" : fmtAgoShort(age)}</span>
         )}

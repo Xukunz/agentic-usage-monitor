@@ -81,6 +81,16 @@ def test_bundle_only_calls_gateway_whitelisted_endpoints():
     assert "X-Requested-With" in js and "Bearer" not in js
     # 好友免登录观看只调用 leaderboard/public，并通过 X-Room-Token 请求头携带观看密钥
     assert "leaderboard/public?" in js and "X-Room-Token" in js
+    # 「接入采集端」抽屉：一键安装 / 升级命令指向 Hub 托管的脚本与代码包（只是展示文本，页面不请求）
+    for text in (
+        "/api/collector/install.ps1",
+        "/api/collector/install.sh",
+        "/api/collector/bundle.zip",
+        "[scriptblock]::Create((irm '",
+        " -Upgrade",
+        "-s -- --upgrade",
+    ):
+        assert text in js, text
 
 
 def test_hub_serves_bundle(tmp_path, monkeypatch):

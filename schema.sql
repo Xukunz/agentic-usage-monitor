@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS quota_snapshots(
 CREATE INDEX IF NOT EXISTS quota_by_user ON quota_snapshots(user_id,tool,recorded_at DESC);
 CREATE TABLE IF NOT EXISTS agent_heartbeats(
  user_id INTEGER NOT NULL DEFAULT 1, machine_id TEXT NOT NULL, os TEXT, last_seen_at TEXT, last_sync_count INTEGER, status TEXT,
+ collector_version TEXT,
  PRIMARY KEY(user_id, machine_id));
 CREATE TABLE IF NOT EXISTS agent_intervals(
  user_id INTEGER NOT NULL DEFAULT 1, machine_id TEXT NOT NULL, seconds INTEGER NOT NULL, PRIMARY KEY(user_id, machine_id));

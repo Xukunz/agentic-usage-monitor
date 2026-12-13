@@ -1,0 +1,2 @@
+# 采集端最小依赖（一键安装脚本只装这些；Hub 的完整依赖见 requirements.txt）
+zstandard>=0.23

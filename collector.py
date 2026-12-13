@@ -1,5 +1,6 @@
 import argparse
 import http.client
+import ipaddress
 import json
 import os
 import platform
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -15,13 +17,36 @@ import zstandard
 
 from adapters import ADAPTERS, agy_snapshots, snapshot
 
-if os.name == "nt" and Path("runtime/windows.json").is_file():
+# 采集端版本：Hub 托管的代码包以这里为准，节点每次上报都会带上，网页据此提示「有新版本」。
+# 修改 collector.py / adapters.py 的行为后请递增。
+COLLECTOR_VERSION = "1.2.0"
+HERE = Path(__file__).resolve().parent
+
+
+def load_env_file(path):
+    """读取与 collector.py 同目录的 .env（一键安装脚本生成）；已存在的环境变量优先。"""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+
+
+load_env_file(HERE / ".env")
+# 旧版 Windows 安装脚本的配置文件，优先于环境变量
+if os.name == "nt" and (HERE / "runtime/windows.json").is_file():
     for key, value in json.loads(
-        Path("runtime/windows.json").read_text(encoding="utf-8-sig")
+        (HERE / "runtime/windows.json").read_text(encoding="utf-8-sig")
     ).items():
         if key in ("HUB_URL", "MACHINE_ID", "API_KEY", "INGEST_TOKEN"):
             os.environ[key] = value
-STATE = Path(os.getenv("STATE_FILE", "runtime/state.json"))
+STATE = Path(os.getenv("STATE_FILE") or HERE / "runtime/state.json")
 HUB = os.getenv("HUB_URL", "http://127.0.0.1:18765").rstrip("/")
 MACHINE = os.getenv("MACHINE_ID") or platform.node()
 # 个人采集令牌（网页右上角「接入采集端」获取）；旧配置里的全局 API_KEY 仍然有效，归到管理员账号
@@ -41,8 +66,33 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 HTTP = urllib.request.build_opener(NoRedirect)
+
+
+PRIVATE_SUFFIXES = (".ts.net", ".local", ".lan", ".internal", ".home.arpa")
+
+
+def direct_host(url):
+    """是否绕过系统代理直连 Hub：HUB_PROXY=direct / system 可强制指定；
+    默认 IP、localhost、单段主机名与常见内网域名直连，公网域名沿用系统代理。"""
+    mode = os.getenv("HUB_PROXY", "").strip().lower()
+    if mode in ("direct", "system"):
+        return mode == "direct"
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host == "localhost" or "." not in host or host.endswith(PRIVATE_SUFFIXES):
+        return True
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
 # Send private Hub traffic directly even when Windows has a system proxy.
-HUB_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+HUB_HTTP = (
+    urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    if direct_host(HUB)
+    else urllib.request.build_opener(NoRedirect)
+)
 MAX_RECORDS = 500
 MAX_BYTES = 512 * 1024
 
@@ -59,6 +109,7 @@ def post(events, quotas, count):
         "quotas": quotas,
         "last_sync_count": count,
         "sync_seconds": int(os.getenv("SYNC_SECONDS", "60")),
+        "collector_version": COLLECTOR_VERSION,
     }
     size = len(events) + len(quotas)
     body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
@@ -302,6 +353,7 @@ def backfill_durations():
             "machine_id": MACHINE,
             "os": platform.system(),
             "durations": items[i : i + MAX_RECORDS],
+            "collector_version": COLLECTOR_VERSION,
         }
         r = send(json.dumps(data, separators=(",", ":")).encode())
         filled += int(r.get("durations") or 0)
@@ -327,7 +379,22 @@ if __name__ == "__main__":
         action="store_true",
         help="从头读取本机全部日志，只补齐 Hub 中缺失的单轮生成耗时后退出",
     )
+    parser.add_argument(
+        "--ping",
+        action="store_true",
+        help="向 Hub 发送一次心跳，验证地址与采集令牌后退出（一键安装脚本使用）",
+    )
+    parser.add_argument("--version", action="version", version=COLLECTOR_VERSION)
     args = parser.parse_args()
+    if args.ping:
+        if not KEY:
+            raise SystemExit("ping failed: 未配置 INGEST_TOKEN")
+        try:
+            post([], [], None)
+        except SyncError as ex:
+            raise SystemExit(f"ping failed {ex} ({HUB})") from ex
+        print("ping ok", HUB, MACHINE, COLLECTOR_VERSION, flush=True)
+        raise SystemExit(0)
     if args.backfill_quotas or args.backfill_durations:
         try:
             if args.backfill_quotas:

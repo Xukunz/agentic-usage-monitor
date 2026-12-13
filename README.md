@@ -11,7 +11,8 @@
 
 - **多用户账号**：管理员生成邀请码，好友自助注册并登录；概览、详情、会话、节点、额度、档位与速率都严格按账号隔离。每个账号有自己的采集令牌（只能上报、不能读数据，可随时重置），Windows / Linux 采集端可经内网或公网入口上报。会话 Cookie 为 HttpOnly、SameSite=Lax，HTTPS 下加 Secure，密码用 scrypt 加盐哈希。
 - **四工具采集**：Codex、Claude Code、DeepSeek Harness、Antigravity。采集端只读本地日志，按文件偏移增量续读，断点原子提交，失败自动重试，上报按事件 ID 幂等去重。
-- **多端同步**：Linux（systemd 用户服务）与 Windows（任务计划程序）节点上报到同一个 Hub；顶部节点状态每 15 秒刷新心跳，显示每台机器的系统、最近同步与累计入库数。
+- **多端同步**：Linux（systemd 用户服务）与 Windows（任务计划程序）节点上报到同一个 Hub；顶部节点状态每 15 秒刷新心跳，显示每台机器的系统、最近同步、累计入库数与采集端版本。
+- **采集端一键安装 / 升级**：Hub 托管采集端代码包与安装脚本，网页上复制一条 PowerShell 或 `curl | bash` 命令即可接入；同一条命令在已有安装上自动升级（校验 sha256、只覆盖代码、增量回填、重启后台任务），落后版本的节点会提示「有新版本」。
 - **实时额度**：5 小时与每周窗口的剩余比例和逐秒倒计时，按已过时间与已用比例外推本窗口是否会提前用尽，并推算「满额价值」（窗口用满时的 API 等价美金）。
 - **订阅月与档位历史**：每个工具独立设置订阅刷新日；按生效日期记录升档 / 降档（如 Pro $20 → Max $100），历史月份始终按当时的档位计算，不被后来的换档污染。
 - **跨档位防削减对比**：5h 满额按天、周满额按周、等效消耗按订阅月画出走势，并按「每 $1 月费」与「折算 $20 基准档」归一化。低使用率窗口按近似推算保留，官方中途重置与离群窗口自动识别并默认剔除；最近窗口较历史基准下降超过 15% 即提示「疑似削减」。概览页的**订阅性价比横评**把三家包月工具放在同一把尺子上比较。
@@ -100,17 +101,44 @@ journalctl --user -u llm-hub -u llm-collector -f
 
 修改配置后执行 `systemctl --user restart llm-hub llm-collector`。需要退出登录后继续运行时，可按机器管理策略启用 `loginctl enable-linger "$USER"`。只采集、不运行 Hub 的 Linux 节点只需安装 zstandard 并启用 `llm-collector`。已安装服务时，请勿在同一目录再并发运行手动采集进程。
 
-## Windows 采集端
+## 采集端一键安装与升级（Windows / Linux / macOS）
 
-好友注册账号后，在自己的 Windows 电脑上接入：
+Hub 自带采集端分发：`/api/collector/bundle.zip` 是只含 `collector.py`、`adapters.py`、`requirements-collector.txt`（只有 zstandard）和 `version.json` 的最小代码包，`install.ps1` / `install.sh` 是一键脚本，脚本里的默认 Hub 地址取自用户下载脚本时访问的地址（经反向代理时为公网子路径）。这些文件开源、不含任何密钥，免登录只读。
 
-1. 安装 Python 3.11+（带 `py` 启动器，或把 `python` 加入 PATH）。
-2. 把仓库克隆或解压到当前用户的固定目录。登录网页，点右上角头像 →「接入采集端」：复制个人采集令牌（默认打码，可显示、复制、重置）和一键安装命令，例如 `powershell -ExecutionPolicy Bypass -File deploy\install.ps1 -Hub https://example.com/llm-monitor`。Hub 地址可以是内网直连地址，也可以是反向代理的公网子路径（需按下文放行 ingest 入口）。
-3. 在项目目录的 PowerShell 里运行这条命令（也可以双击 `deploy\install.bat` 再按提示输入 Hub 地址），按提示粘贴采集令牌——输入时不显示，也不会进入命令历史——机器名直接回车使用电脑名。
-4. 脚本会创建虚拟环境、安装 zstandard，并以当前用户注册计划任务 `LLM-Monitor-<用户名>`：立即用 `pythonw.exe` 在后台运行，之后每次登录自动启动。约一分钟后网页顶部会出现这台电脑的节点，日志在 `runtime\collector.log`。连接参数以明文保存在 `runtime\windows.json`（`HUB_URL`、`MACHINE_ID`、`INGEST_TOKEN`），脚本会收紧 runtime 目录的 ACL，请勿同步或分享该目录。
-5. 更换配置时重新运行安装脚本；在网页上重置令牌后旧令牌立即失效，需要重新运行脚本填入新令牌。在任务计划程序中停止并删除对应任务即可取消自启。自定义日志路径请设置用户环境变量后重新登录（`runtime\windows.json` 中的连接参数优先于环境变量）。
+好友注册后登录网页，点右上角头像 →「接入采集端」，按系统复制命令即可：
 
-旧版用 `API_KEY` 安装的节点无需改动，数据继续归管理员账号。
+```powershell
+# Windows（PowerShell 5.1+，无需管理员）：首次安装，运行后按提示粘贴采集令牌（输入时不显示）
+& ([scriptblock]::Create((irm 'https://example.com/llm-monitor/api/collector/install.ps1')))
+# 已有设备一键升级（不用重填令牌）
+& ([scriptblock]::Create((irm 'https://example.com/llm-monitor/api/collector/install.ps1'))) -Upgrade
+```
+
+```bash
+# Linux / macOS：首次安装（令牌也可用 --token 或环境变量 INGEST_TOKEN 传入）
+curl -fsSL https://example.com/llm-monitor/api/collector/install.sh | bash
+# 一键升级
+curl -fsSL https://example.com/llm-monitor/api/collector/install.sh | bash -s -- --upgrade
+```
+
+网页里的「命令中包含我的令牌」开关会把 `-Token` / `--token` 附在命令里（界面打码，复制得到完整命令），粘贴后无需再输入任何内容；令牌会进入 shell 历史，介意时请保持关闭。
+
+**全新安装**：检测 Python 3.10+（Windows 未安装时可选择用 winget 为当前用户安装）→ 在 `%LOCALAPPDATA%\agentic-usage-monitor`（Linux / macOS 为 `~/.local/share/agentic-usage-monitor`）创建独立虚拟环境并安装 zstandard → 下载并校验代码包 → 写入 `.env`（`HUB_URL`、`MACHINE_ID`、`INGEST_TOKEN`，仅当前用户可读）→ 发送一次心跳验证地址与令牌 → 注册后台自启：Windows 为计划任务 `LLM-Monitor-<用户名>`（登录后用 `pythonw.exe` 静默运行，不弹黑框），Linux 为 `systemd --user` 服务 `agentic-usage-monitor`，macOS 为 launchd。首次验证失败会删掉刚写入的 `.env`，重新运行时会再次询问令牌。
+
+**升级**（同一条命令检测到已有安装时自动进入，`-Upgrade` / `--upgrade` 只是强制要求已有安装）：先下载并校验代码包（校验失败直接中止，原有安装不动）→ 停止计划任务 / 服务，并只结束本安装目录 `.venv` 里运行 `collector.py` 的进程 → 只覆盖代码文件，**保留 `.env`、`runtime\windows.json`、`.venv` 与 `runtime/` 里的采集断点** → 依赖清单有变化才重新安装 → 增量回填历史耗时与额度快照（`--backfill-durations`、`--backfill-quotas`，只补缺失数据）→ 心跳验证 → 重新启用并拉起后台任务，输出「升级完成（旧版本 → 新版本）」。中途失败时会把原来的计划任务重新拉起。旧版 `deploy\install.ps1` 装在仓库目录的 Windows 节点也能直接升级：脚本从计划任务找到原目录并原地更新。
+
+| 参数（PowerShell / Bash） | 说明 |
+|---|---|
+| `-HubUrl` / `--hub-url` | Hub 地址；默认是下载脚本时的地址，升级时也可从已有配置读取 |
+| `-Token` / `--token` | 个人采集令牌；不传时隐藏输入（只在全新安装时需要） |
+| `-NodeName` / `--node-name` | 节点名，默认电脑名 |
+| `-InstallDir` / `--install-dir` | 安装目录；Windows 默认先找已有计划任务的目录 |
+| `-Upgrade` / `--upgrade` · `-SkipBackfill` / `--skip-backfill` | 只做升级 · 升级时跳过回填 |
+| `--no-service` | （Bash）不注册后台服务 |
+
+采集端版本号定义在 `collector.py` 的 `COLLECTOR_VERSION`，每次上报都会带上；修改采集逻辑后请递增，Hub 重启即托管新版，网页顶栏会给版本落后（或旧版未上报版本号）的节点显示「有新版本」，点击直接打开升级命令。卸载：Windows 在任务计划程序中删除 `LLM-Monitor-<用户名>` 后删除安装目录；Linux 执行 `systemctl --user disable --now agentic-usage-monitor` 后删除安装目录。
+
+不想用一键脚本时，也可以下载代码包解压，把网页上的 `.env` 内容保存到同目录，`pip install -r requirements-collector.txt` 后运行 `python collector.py`；或使用仓库里的 `deploy/install.ps1`、`deploy/llm-collector.service` 手动部署。旧版用 `API_KEY` 安装的节点无需改动，数据继续归管理员账号。
 
 ## 通过反向代理子路径公开访问（可选）
 
@@ -170,9 +198,25 @@ location ^~ /llm-monitor/ {
     proxy_set_header Cookie $kedu_cookie;
     add_header Cache-Control "private, no-store, max-age=0" always;
 }
+
+# 采集端分发（一键安装脚本与代码包，开源无密钥）：免登录只读，只放行 4 个文件的 GET/HEAD
+# http 块另加：limit_req_zone $binary_remote_addr zone=kedu_dist:1m rate=30r/m;
+location ^~ /llm-monitor/api/collector/ {
+    if ($uri !~ "^/llm-monitor/api/collector/(version|bundle[.]zip|install[.]ps1|install[.]sh)$") { return 404; }
+    if ($request_method !~ "^(GET|HEAD)$") { return 405; }
+    limit_req zone=kedu_dist burst=20 nodelay;
+    limit_req_status 429;
+    proxy_pass http://127.0.0.1:18765/api/collector/;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Prefix /llm-monitor;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Authorization "";
+    proxy_set_header Cookie "";
+}
 ```
 
-`Authorization` 不做设置即原样透传。所有私密接口未登录时返回 401（前端随即显示登录页），采集令牌访问上报以外的接口返回 403；用会话 Cookie 发起的写请求必须带 `X-Requested-With: kedu` 请求头（前端自动携带），可抵御跨站请求伪造。`tests/test_static_bundle.py` 会检查构建产物调用的接口都在上面的白名单内。
+安装脚本里的默认 Hub 地址由 `X-Forwarded-Proto`、`X-Forwarded-Host`、`X-Forwarded-Prefix` 拼出（形状不安全时留空，让用户自己传地址）；也可以在 `hub.env` 里用 `PUBLIC_URL` 固定。`Authorization` 不做设置即原样透传。所有私密接口未登录时返回 401（前端随即显示登录页），采集令牌访问上报以外的接口返回 403；用会话 Cookie 发起的写请求必须带 `X-Requested-With: kedu` 请求头（前端自动携带），可抵御跨站请求伪造。`tests/test_static_bundle.py` 会检查构建产物调用的接口都在上面的白名单内。
 
 **好友免登录观看（可选）**：只读榜单页 `/board` 与它用到的 `main.js`、`style.css` 不含任何数据；榜单数据只经 `GET /api/leaderboard/public` 返回，由 Hub 按请求头 `X-Room-Token` 校验观看密钥（管理员在「排行榜 → 好友观看链接」里开启）。上面的前缀规则已放行静态文件，再给这两处加精确匹配：
 
@@ -292,7 +336,9 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 | `DB_FILE` / `SYNC_PRICES` | `runtime/hub.db`。`SYNC_PRICES=0` 关闭自动下载价表 |
 | `HUB_URL` / `MACHINE_ID` | `http://127.0.0.1:18765` / 主机名。可以是直连地址，也可以是反向代理的公网子路径；每台机器使用不同 ID |
 | `INGEST_TOKEN` | 采集端使用的个人采集令牌（网页右上角「接入采集端」）。未设置时回退到 `API_KEY`，即上报到管理员账号 |
-| `STATE_FILE` / `SYNC_SECONDS` | `runtime/state.json` / 60 秒 |
+| `STATE_FILE` / `SYNC_SECONDS` | 采集端目录下的 `runtime/state.json` / 60 秒。采集端还会读取与 `collector.py` 同目录的 `.env`（一键脚本生成），已有环境变量优先 |
+| `HUB_PROXY` | 采集端连接 Hub 是否走系统代理：默认 IP、localhost、单段主机名与 `.ts.net`、`.local`、`.lan` 等内网域名直连，其他域名沿用系统代理；`direct` / `system` 强制指定 |
+| `PUBLIC_URL` | Hub 侧可选：固定注入一键安装脚本的 Hub 地址（如 `https://example.com/llm-monitor`）；默认按反向代理请求头推断 |
 | `EXPECTED_NODES` / `NODE_ALIASES` | 预期节点 ID（逗号分隔），从未接入的机器也会显示。别名格式 `PC-123=win-pc,server=linux`，只改变顶部显示 |
 | `REMOTE_QUOTA` | 设为 0 禁止 Claude Code 与 Antigravity 在线查询额度。多端共用账号时建议只在一个常开节点启用 |
 | `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `DSH_HOME` | 用户目录下的 `.codex`、`.claude`、`.dsh` |
@@ -327,7 +373,7 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 | `GET /api/admin/users` | 用户列表与每人的记录数、节点数、最近心跳（仅管理员） |
 | `GET /api/admin/invites` · `POST /api/admin/invites` · `DELETE /api/admin/invites/{code}` | 邀请码列表、生成（可选 `expires_days`，1–90 或 null 不过期）、作废未使用的邀请码（仅管理员） |
 | `GET /api/summary` | 汇总，可选 `tool`、`machine_id`、`model` |
-| `GET /api/nodes` | 自己的节点心跳与状态 |
+| `GET /api/nodes` | 自己的节点心跳与状态，含每个节点的 `collector_version`（旧版采集端为 null）与 Hub 托管的最新版本 `collector_latest` |
 | `GET /api/sessions` | 会话聚合，可选 `tool`、`machine_id`、`model`；带 `session_id` 时返回逐轮记录 |
 | `GET /api/tools/{tool}/detail` | 单工具详情（今日 / 本周 / 本月 / 累计、实时额度、本订阅月），可选 `machine_id` |
 | `GET /api/tools/{tool}/subscription` | 刷新日、档位历史、全部历史订阅月、横评行，以及 `granular`（5h 按天 / 周按周的序列、窗口明细与趋势）和 `rules`（估算与异常判定阈值） |
@@ -341,7 +387,10 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 | `POST /api/leaderboard/config` | 仅管理员：`{"enabled": true}` 开关好友观看链接，`{"regenerate_token": true}` 更换观看密钥 |
 | `GET /api/leaderboard/public` | **公开的只读观看入口，只认请求头 `X-Room-Token`**（观看密钥）。参数同 `GET /api/leaderboard`；只返回与站内相同的脱敏字段，不含「我」与任何配置。未开启返回 404，密钥错误返回 401，按来源限速 |
 | `GET /board` | 只读榜单页面（与主界面同一份 `index.html`） |
-| `POST /api/ingest` | 采集端上报，只认 `Authorization: Bearer <个人采集令牌>`（或 `API_KEY`），不接受会话 Cookie；采集令牌访问其他接口返回 403。事件可带 `duration_ms`（非法值按空处理）；`durations` 列表只给已入库且耗时为空的轮次补值 |
+| `GET /api/collector/version` | **公开**：最新采集端版本、构建哈希、代码包 `sha256` 与大小 |
+| `GET /api/collector/bundle.zip` | **公开**：采集端最小代码包（内容固定时哈希不变，响应头带 `X-Content-SHA256`） |
+| `GET /api/collector/install.ps1` · `GET /api/collector/install.sh` | **公开**：一键安装 / 升级脚本，默认 Hub 地址按请求推断。以上 4 个接口支持 HEAD，按来源限速 |
+| `POST /api/ingest` | 采集端上报（带 `collector_version`），只认 `Authorization: Bearer <个人采集令牌>`（或 `API_KEY`），不接受会话 Cookie；采集令牌访问其他接口返回 403。事件可带 `duration_ms`（非法值按空处理）；`durations` 列表只给已入库且耗时为空的轮次补值 |
 
 `tool` 取值为 `codex`、`claude_code`、`deepseek_harness`、`antigravity`。`/api/summary` 与 `/api/tools/{tool}/detail` 的 `speed` 字段是按模型的速率统计。
 
@@ -363,7 +412,7 @@ npm run build    # 类型检查后覆盖 static/，重启 Hub 即生效
 .venv/bin/python -m pytest -q
 ```
 
-测试使用脱敏的临时文件和独立数据库，覆盖旧库迁移与自动备份、登录会话与防跨站请求、邀请码注册与防重复使用、多用户数据隔离、采集令牌权限、管理员权限、站内排行榜与隐私开关、采集解析、上报去重、额度窗口、订阅月边界与夏令时、档位生效日期匹配、跨档位归一化、环比与疑似削减判定，以及前端构建产物契约。实际采集时请勿与常驻采集端并发运行 `collector.py --once`。
+测试使用脱敏的临时文件和独立数据库，覆盖旧库迁移与自动备份、登录会话与防跨站请求、邀请码注册与防重复使用、多用户数据隔离、采集令牌权限、管理员权限、站内排行榜与隐私开关、采集端代码包与哈希、安装脚本渲染与语法、节点版本上报、采集解析、上报去重、额度窗口、订阅月边界与夏令时、档位生效日期匹配、跨档位归一化、环比与疑似削减判定，以及前端构建产物契约。实际采集时请勿与常驻采集端并发运行 `collector.py --once`。
 
 ## 许可证与声明
 

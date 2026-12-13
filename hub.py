@@ -17,7 +17,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import (
     AwareDatetime,
@@ -30,6 +30,7 @@ from pydantic import (
 from tzlocal import get_localzone
 
 import accounts
+import distribution
 import leaderboard as lb
 import plans
 import pricing
@@ -190,6 +191,12 @@ def migrate(db):
     db.execute("commit")
 
 
+def add_columns(db):
+    """平滑新增的可空列：旧行保持 NULL，不需要备份或重建表。"""
+    if "collector_version" not in table_columns(db, "agent_heartbeats"):
+        db.execute("alter table agent_heartbeats add column collector_version text")
+
+
 ADMIN_PASSWORD_FILE = "admin-initial-password.txt"
 
 
@@ -260,6 +267,7 @@ async def lifespan(app):
         if legacy:
             migrate(db)
         db.executescript((ROOT / "schema.sql").read_text())
+        add_columns(db)
         bootstrap_admin(db)
         pricing.init_prices(db)
         now = datetime.now(UTC)
@@ -285,11 +293,18 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 # 兼容：Bearer <全局 API_KEY> 视为管理员（id=1），旧版采集端与脚本无需改动。
 
 LB_PUBLIC_PATH = "/api/leaderboard/public"
+COLLECTOR_PATHS = {
+    "/api/collector/version",
+    "/api/collector/bundle.zip",
+    "/api/collector/install.ps1",
+    "/api/collector/install.sh",
+}
 OPEN_PATHS = {
     "/api/auth/login",
     "/api/auth/register",
     "/api/auth/logout",
     LB_PUBLIC_PATH,
+    *COLLECTOR_PATHS,
 }
 TOKEN_PATHS = {"/api/ingest"}  # 只接受 Bearer 令牌（采集令牌或 API_KEY）
 USER_COLUMNS = "id,username,display_name,role,show_in_leaderboard,share_roi,created_at"
@@ -479,6 +494,10 @@ class Batch(BaseModel):
     durations: list[DurationFix] = Field(default_factory=list, max_length=2000)
     last_sync_count: Count | None = None
     sync_seconds: int | None = Field(None, ge=1, le=86400)
+    # 旧版采集端不带版本号：记为 NULL，网页显示「有新版本」
+    collector_version: (
+        Annotated[str, StringConstraints(pattern=r"^[0-9A-Za-z.+-]{1,32}$")] | None
+    ) = None
 
 
 def refresh_time(db, uid):
@@ -503,9 +522,18 @@ def ingest(b: Batch, user: Me):
         synced = max(0, b.last_sync_count - (len(b.events) - len(events)))
     with connect() as db:
         db.execute(
-            "insert or replace into agent_heartbeats(user_id,machine_id,os,last_seen_at,last_sync_count,status)"
-            " values(?,?,?,?,?,?)",
-            (uid, b.machine_id, b.os, iso(time.time()), synced, "online"),
+            "insert or replace into agent_heartbeats"
+            "(user_id,machine_id,os,last_seen_at,last_sync_count,status,collector_version)"
+            " values(?,?,?,?,?,?,?)",
+            (
+                uid,
+                b.machine_id,
+                b.os,
+                iso(time.time()),
+                synced,
+                "online",
+                b.collector_version,
+            ),
         )
         if b.sync_seconds:
             db.execute(
@@ -871,6 +899,7 @@ def node_list(db, uid, now):
                 "normal_seconds": normal,
                 "offline_seconds": 900,
                 "status": status,
+                "collector_version": row["collector_version"] if row else None,
             }
         )
     return nodes
@@ -881,7 +910,11 @@ def nodes(user: Me):
     with connect() as db:
         db.execute("begin")
         now = datetime.now(UTC)
-        return {"nodes": node_list(db, user["id"], now), "server_time": iso(now)}
+        return {
+            "nodes": node_list(db, user["id"], now),
+            "server_time": iso(now),
+            "collector_latest": distribution.collector_version(),
+        }
 
 
 PlanName = Annotated[
@@ -2256,6 +2289,64 @@ async def leaderboard_public(
     if fail:
         return reject(*fail)
     return await asyncio.to_thread(lb_public_view, month, sort, tool)
+
+
+# ───────────── 采集端分发（免登录、只读、无密钥） ─────────────
+COLLECTOR_LIMIT = (60, 60.0)  # 每个来源 60 秒内最多 60 次
+
+
+def collector_rate(req):
+    if not rate_ok("collector", client_source(req), *COLLECTOR_LIMIT):
+        raise HTTPException(429, "请求过于频繁，请稍后再试")
+
+
+DIST_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+@app.api_route("/api/collector/version", methods=["GET", "HEAD"])
+def collector_latest(req: Request):
+    collector_rate(req)
+    b = distribution.build_bundle()
+    body = {k: b[k] for k in ("version", "build", "sha256", "size", "files")}
+    return JSONResponse(body, headers=DIST_HEADERS)
+
+
+@app.api_route("/api/collector/bundle.zip", methods=["GET", "HEAD"])
+def collector_bundle(req: Request):
+    collector_rate(req)
+    b = distribution.build_bundle()
+    return Response(
+        b["zip"],
+        media_type="application/zip",
+        headers={
+            **DIST_HEADERS,
+            "Content-Disposition": 'attachment; filename="collector-bundle.zip"',
+            "X-Collector-Version": b["version"],
+            "X-Content-SHA256": b["sha256"],
+        },
+    )
+
+
+def install_script(req, name):
+    collector_rate(req)
+    base = distribution.public_base(
+        req.headers, req.url.scheme, req.headers.get("host", "")
+    )
+    return PlainTextResponse(
+        distribution.render_script(name, base),
+        media_type="text/plain; charset=utf-8",
+        headers=DIST_HEADERS,
+    )
+
+
+@app.api_route("/api/collector/install.ps1", methods=["GET", "HEAD"])
+def collector_install_ps1(req: Request):
+    return install_script(req, "install.ps1")
+
+
+@app.api_route("/api/collector/install.sh", methods=["GET", "HEAD"])
+def collector_install_sh(req: Request):
+    return install_script(req, "install.sh")
 
 
 @app.get("/board", include_in_schema=False)

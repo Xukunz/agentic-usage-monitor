@@ -28,11 +28,15 @@ export interface NodeInfo {
   normal_seconds: number;
   offline_seconds: number;
   status: NodeStatus;
+  /** 采集端版本；旧版采集端不上报，为 null */
+  collector_version?: string | null;
 }
 
 export interface NodesResponse {
   nodes: NodeInfo[];
   server_time: string;
+  /** Hub 托管的最新采集端版本 */
+  collector_latest?: string;
 }
 
 export interface QuotaWindow {
