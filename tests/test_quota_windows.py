@@ -365,3 +365,42 @@ def test_backfill_quotas_posts_history_without_touching_state(tmp_path, monkeypa
     events, quotas, count = sent[0]
     assert events == [] and count == 0 and len(quotas) == 3
     assert not (tmp_path / "state.json").exists()
+
+
+def quota_at(c, when, five=None, week=(14.0, 120)):
+    """在 when 时刻上报一条 Claude Code 额度快照；five / week 为 (已用百分比, 距重置分钟数)。"""
+    q = {"tool": "claude_code", "recorded_at": when.isoformat()}
+    for label, w in (("5h", five), ("7d", week)):
+        if w:
+            q[f"window_{label}_used_pct"] = w[0]
+            q[f"window_{label}_resets_at"] = (
+                when + timedelta(minutes=w[1])
+            ).isoformat()
+    r = c.post("/api/ingest", json={"machine_id": "linux", "quotas": [q]})
+    assert r.status_code == 200, r.text
+
+
+def live_claude(c):
+    return c.get("/api/tools/claude_code/detail").json()["quotas"]["claude_code"]
+
+
+def test_idle_5h_window_after_reset_shows_refreshed(client):  # noqa: F811
+    now = datetime.now(UTC)
+    # 5h 窗口用满，10 分钟前已经重置；之后的快照只有周窗口（重置后尚未开始新窗口）
+    quota_at(client, now - timedelta(minutes=50), five=(100.0, 40))
+    quota_at(client, now - timedelta(minutes=5))
+    q = live_claude(client)
+    assert q["5h"]["expired"] is True and q["5h"]["used_percent"] == 0
+    assert q["7d"]["used_percent"] == 14.0 and q["7d"]["expired"] is False
+    # 新请求开始新窗口后，恢复使用最新快照
+    quota_at(client, now, five=(3.0, 299))
+    q = live_claude(client)
+    assert q["5h"]["used_percent"] == 3.0 and q["5h"]["expired"] is False
+
+
+def test_missing_window_still_in_progress_is_not_guessed(client):  # noqa: F811
+    now = datetime.now(UTC)
+    # 旧快照里的 5h 窗口还没到重置时刻：状态未知，不沿用
+    quota_at(client, now - timedelta(minutes=30), five=(40.0, 120))
+    quota_at(client, now - timedelta(minutes=5))
+    assert "5h" not in live_claude(client)

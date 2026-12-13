@@ -717,6 +717,26 @@ def window_values(db, uid, q, now):
     return result
 
 
+def reset_fallback(db, uid, tool, group, values, now):
+    """最新快照缺少某个窗口时，沿用最近一条带该窗口、且重置时刻已过的快照（显示为已刷新）。
+
+    Claude 的 5 小时窗口重置后、下一次请求开始新窗口之前，官方 usage 接口不给重置时间，
+    采集端无法记录这个窗口；此时旧窗口必然已经重置，剩余应为 100%。仍在窗口期内的旧值不沿用。
+    """
+    for k in ("5h", "7d"):
+        if k in values:
+            continue
+        row = db.execute(
+            f"select * from quota_snapshots where user_id=? and tool=? and quota_group=?"
+            f" and window_{k}_used_pct is not null order by recorded_at desc limit 1",
+            (uid, tool, group),
+        ).fetchone()
+        reset = row[f"window_{k}_resets_at"] if row else None
+        if reset and datetime.fromisoformat(reset) <= now:
+            values[k] = window_values(db, uid, row, now)[k]
+    return values
+
+
 def windows(db, uid, now, tools=("codex", "claude_code", "antigravity")):
     out = {}
     for tool in tools:
@@ -734,7 +754,9 @@ def windows(db, uid, now, tools=("codex", "claude_code", "antigravity")):
             " order by quota_group",
             (uid, tool, *latest),
         ):
-            values = window_values(db, uid, q, now)
+            values = reset_fallback(
+                db, uid, tool, q["quota_group"], window_values(db, uid, q, now), now
+            )
             if q["quota_group"]:
                 groups.append({"name": q["quota_group"], **values})
             else:
