@@ -2,6 +2,7 @@ import {
   ArrowDownUp,
   Clock,
   Cpu,
+  Gauge,
   DollarSign,
   Folder,
   FunnelX,
@@ -44,7 +45,9 @@ import {
   fmtDuration,
   fmtFullDateTime,
   fmtInt,
+  fmtMs,
   fmtPct,
+  fmtRate,
   fmtUsd,
   shortId,
 } from "../lib/format";
@@ -131,6 +134,31 @@ const PAGE = 80;
 interface Round extends EventRow {
   n: number;
   tokens: number;
+  /** 该轮 tok/s；没有耗时记录时为 null */
+  rate: number | null;
+  /** 是否满足模型均速的抗噪条件（与 hub.speed_sample 一致） */
+  valid: boolean;
+}
+
+// 与 hub.SPEED_MIN_OUTPUT / SPEED_RANGE 保持一致
+const SPEED_MIN_OUTPUT = 20;
+const SPEED_RANGE: [number, number] = [0.5, 2000];
+
+function roundRate(e: EventRow): { rate: number | null; valid: boolean } {
+  const ms = e.duration_ms;
+  if (ms == null || !(ms > 0)) return { rate: null, valid: false };
+  const rate = e.output_tokens / (ms / 1000);
+  if (!Number.isFinite(rate)) return { rate: null, valid: false };
+  return { rate, valid: e.output_tokens >= SPEED_MIN_OUTPUT && rate >= SPEED_RANGE[0] && rate <= SPEED_RANGE[1] };
+}
+
+function RateCell({ r }: { r: Round }) {
+  if (r.rate == null) return <span class="text-ink-4">—</span>;
+  return (
+    <span class={r.valid ? "" : "text-ink-4"} title={r.valid ? undefined : "输出过短或速率异常，不计入模型平均速率"}>
+      {fmtRate(r.rate)}
+    </span>
+  );
 }
 
 function SessionDrawerBody({ row, onClose }: { row: Row; onClose: () => void }) {
@@ -149,7 +177,14 @@ function SessionDrawerBody({ row, onClose }: { row: Row; onClose: () => void }) 
       ...e,
       n: i + 1,
       tokens: e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_write_tokens,
+      ...roundRate(e),
     }));
+    // 会话级速率：有效轮次的 Σ输出 ÷ Σ耗时
+    const timed = rounds.filter((r) => r.valid);
+    const speedOut = timed.reduce((a, r) => a + r.output_tokens, 0);
+    const speedSec = timed.reduce((a, r) => a + (r.duration_ms ?? 0) / 1000, 0);
+    const speed = speedSec > 0 ? { rate: speedOut / speedSec, samples: timed.length } : null;
+    const withDuration = rounds.filter((r) => r.rate != null).length;
     const total = emptyAgg();
     const models = new Map<string, number>();
     const tiers = new Set<string>();
@@ -182,7 +217,7 @@ function SessionDrawerBody({ row, onClose }: { row: Row; onClose: () => void }) 
         items,
       });
     }
-    return { rounds, total, models, tiers: [...tiers], size, buckets, first: rounds[0], last: rounds[rounds.length - 1] };
+    return { rounds, total, models, tiers: [...tiers], size, buckets, first: rounds[0], last: rounds[rounds.length - 1], speed, withDuration };
   }, [q.data]);
 
   const multi = data ? data.models.size > 1 : false;
@@ -278,6 +313,21 @@ function SessionDrawerBody({ row, onClose }: { row: Row; onClose: () => void }) 
                   ))}
               </dd>
               <dt class="inline-flex items-center gap-1.5 text-ink-3">
+                <Gauge size={12} /> 速率
+              </dt>
+              <dd class="m-0">
+                {data.speed ? (
+                  <>
+                    <b class="font-semibold tabular-nums">{fmtRate(data.speed.rate)}</b> tok/s
+                    <span class="ml-1.5 text-ink-3">
+                      {fmtInt(data.speed.samples)} 轮有效样本{data.withDuration < data.rounds.length ? ` · ${fmtInt(data.rounds.length - data.withDuration)} 轮无耗时记录` : ""}
+                    </span>
+                  </>
+                ) : (
+                  <span class="text-ink-3">{data.withDuration ? "有耗时记录，但没有满足统计条件的轮次（输出 ≥ 20 Token）" : "这个会话没有耗时记录"}</span>
+                )}
+              </dd>
+              <dt class="inline-flex items-center gap-1.5 text-ink-3">
                 <Folder size={12} /> 项目
               </dt>
               <dd class="m-0 truncate">{row.project_name || "—"}</dd>
@@ -356,6 +406,12 @@ function SessionDrawerBody({ row, onClose }: { row: Row; onClose: () => void }) 
                         )}
                       </div>
                       {multi && b.items.length === 1 && <div class="mt-1 font-mono text-[11.5px] text-ink-2">{r.model}</div>}
+                      {b.items.length === 1 && r.rate != null && (
+                        <div class="mt-1 inline-flex items-center gap-1 text-[11.5px] text-ink-2">
+                          <Gauge size={11} />
+                          {fmtMs(r.duration_ms)} · {fmtRate(r.rate)} tok/s
+                        </div>
+                      )}
                       <div class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 border-t border-line pt-2 text-[11.5px]">
                         {(["输入", "输出", "缓存读", "缓存写"] as const).map((n, j) => (
                           <div class="flex justify-between gap-2">
@@ -376,7 +432,7 @@ function SessionDrawerBody({ row, onClose }: { row: Row; onClose: () => void }) 
                 <span class="text-[11.5px] text-ink-3">最新在前 · 共 {fmtInt(data.rounds.length)} 轮</span>
               </div>
               <div class="max-h-[420px] overflow-auto rounded-lg border border-line">
-                <table class="tbl">
+                <table class="tbl tbl-tight">
                   <thead>
                     <tr>
                       <th class="l">#</th>
@@ -386,6 +442,8 @@ function SessionDrawerBody({ row, onClose }: { row: Row; onClose: () => void }) 
                       <th>输出</th>
                       <th>缓存读</th>
                       <th>缓存写</th>
+                      <th title="请求发出 → 响应完成">耗时</th>
+                      <th title="输出 Token ÷ 耗时">tok/s</th>
                       <th class="l">计价</th>
                       <th>美金</th>
                     </tr>
@@ -402,6 +460,10 @@ function SessionDrawerBody({ row, onClose }: { row: Row; onClose: () => void }) 
                         <td>{fmtCompact(r.output_tokens)}</td>
                         <td>{fmtCompact(r.cache_read_tokens)}</td>
                         <td>{fmtCompact(r.cache_write_tokens)}</td>
+                        <td class="whitespace-nowrap text-ink-2">{fmtMs(r.duration_ms)}</td>
+                        <td>
+                          <RateCell r={r} />
+                        </td>
                         <td class="l text-[12px]">
                           <TierIcon tier={r.pricing_tier} />
                         </td>

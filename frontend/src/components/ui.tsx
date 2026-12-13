@@ -226,7 +226,7 @@ export async function copyText(text: string): Promise<boolean> {
   return ok;
 }
 
-export function CopyButton({ text, label = "复制", what = "内容" }: { text: string; label?: string; what?: string }) {
+export function CopyButton({ text, label = "复制", what = "内容", preview }: { text: string; label?: string; what?: string; preview?: string }) {
   const [done, setDone] = useState(false);
   return (
     <button
@@ -236,7 +236,8 @@ export function CopyButton({ text, label = "复制", what = "内容" }: { text: 
         const ok = await copyText(text);
         if (ok) {
           setDone(true);
-          toast.success(`已复制${what}`, text.length > 64 ? text.slice(0, 64) + "…" : text);
+          const shown = preview ?? text;
+          toast.success(`已复制${what}`, shown.length > 64 ? shown.slice(0, 64) + "…" : shown);
           setTimeout(() => setDone(false), 1600);
         } else toast.error("复制失败", "浏览器拒绝访问剪贴板，请手动选择文本复制");
       }}

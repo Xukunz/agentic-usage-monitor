@@ -14,7 +14,8 @@
 - **实时额度**：5 小时与每周窗口的剩余比例和逐秒倒计时，按已过时间与已用比例外推本窗口是否会提前用尽，并推算「满额价值」（窗口用满时的 API 等价美金）。
 - **订阅月与档位历史**：每个工具独立设置订阅刷新日；按生效日期记录升档 / 降档（如 Pro $20 → Max $100），历史月份始终按当时的档位计算，不被后来的换档污染。
 - **跨档位防削减对比**：5h 满额按天、周满额按周、等效消耗按订阅月画出走势，并按「每 $1 月费」与「折算 $20 基准档」归一化。低使用率窗口按近似推算保留，官方中途重置与离群窗口自动识别并默认剔除；最近窗口较历史基准下降超过 15% 即提示「疑似削减」。概览页的**订阅性价比横评**把三家包月工具放在同一把尺子上比较。
-- **联机排行榜**：与好友比较本月的总等效美金、各工具消耗结构与回本倍数。一台 Hub 做房主，其他人的 Hub 每 5 分钟推送一次脱敏后的月度汇总；房间密钥与 API_KEY 完全隔离，联机数据不含项目名、路径、会话 ID 或主机名。
+- **联机排行榜**：与好友比较本月的总等效美金、各工具消耗结构与回本倍数。一台 Hub 做房主，其他人的 Hub 每 5 分钟推送一次脱敏后的月度汇总；房间密钥与 API_KEY 完全隔离，联机数据不含项目名、路径、会话 ID 或主机名。房主可以把「好友免登录观看链接」发给只想看榜的朋友，对方不用登录统一入口就能看只读榜单。
+- **模型速率（tok/s）**：从四个工具的日志里取每轮请求的端到端耗时（请求发出 → 响应完成，含首字延迟），按模型统计加权平均输出速率与中位数；概览有速率榜，各家详情的模型占比和会话逐轮明细也会标出耗时与 tok/s。日志里没有耗时的轮次记为空，不做估算。
 - **DeepSeek 峰谷计价**：工作日北京时间峰时按双倍计价（排除中国法定节假日），统计谷时节省与节省率，并画出当天的峰谷时段。
 - **定价管理**：每日同步 LiteLLM 基准价，可为任意模型设置本地单价或别名，保存后重算全部历史费用。
 - **会话明细**：按关键字、工具、节点、模型、时间筛选和排序，在侧边抽屉（移动端为底部弹层）查看逐轮 Token 与费用。
@@ -144,12 +145,38 @@ location = /llm-monitor/api/leaderboard/sync {
 
 好友只在同一内网（如 Tailscale）时不需要这一步，直接填写 Hub 的内网地址即可。
 
+**好友免登录观看（可选）**：只读榜单页 `/board` 与它用到的 `main.js`、`style.css` 不含任何数据，可以不经登录放行；榜单数据只经 `GET /api/leaderboard/public` 返回，由 Hub 按请求头 `X-Room-Token` 校验房间密钥。三处都要写成精确匹配，否则会落进上面需要登录的前缀规则：
+
+```nginx
+# http 块
+limit_req_zone $binary_remote_addr zone=lb_public:1m rate=20r/m;
+
+# server 块
+location = /llm-monitor/board {
+    if ($request_method !~ "^(GET|HEAD)$") { return 405; }
+    proxy_pass http://127.0.0.1:18765/board;
+    proxy_set_header Authorization "";
+    proxy_set_header Cookie "";
+    add_header Referrer-Policy no-referrer always;
+}
+location = /llm-monitor/main.js   { proxy_pass http://127.0.0.1:18765/main.js;   proxy_set_header Authorization ""; proxy_set_header Cookie ""; }
+location = /llm-monitor/style.css { proxy_pass http://127.0.0.1:18765/style.css; proxy_set_header Authorization ""; proxy_set_header Cookie ""; }
+location = /llm-monitor/api/leaderboard/public {
+    if ($request_method != GET) { return 405; }
+    limit_req zone=lb_public burst=10 nodelay;
+    limit_req_status 429;
+    proxy_pass http://127.0.0.1:18765/api/leaderboard/public$is_args$args;
+    proxy_set_header Authorization "";
+    proxy_set_header Cookie "";
+}
+```
+
 ## 界面导航
 
-- **用量概览**：今日、本月、历史累计、订阅性价比横评、实时额度与近期趋势，可按节点查看。
+- **用量概览**：今日、本月、历史累计、订阅性价比横评、实时额度、近期趋势与模型平均速率，可按节点查看。
 - **各家详情**：切换四个工具；今日、本周、本月、累计和模型占比随所选节点变化，趋势图提供近 14 天、近 12 周、近 12 个月三种粒度。自然周按 Hub 时区从周一算到周日，与账号的 168 小时额度窗口分开统计。订阅制工具下方是本订阅月、额度窗口明细和历史订阅月对比；按量计费的 DeepSeek Harness 只显示本月消耗、峰谷价分布和用量走势，没有档位、刷新日与防削减对比。
 - **排行榜**：联机好友的本月用量 PK，见下文「联机排行榜」。
-- **会话明细**：额外提供工具和模型筛选，切回概览时这些筛选不生效。
+- **会话明细**：额外提供工具和模型筛选，切回概览时这些筛选不生效；抽屉里的逐轮明细列出每轮耗时与 tok/s。
 - **定价管理**：维护单价、别名，重算历史费用。
 - 概览与详情可在 API 等价美金和 Token 之间切换，选择保存在浏览器。界面支持浅色 / 深色并适配移动端。
 - **节点状态灯**：最近一次心跳距今不足 3 个采集间隔（默认 180 秒）为绿灯，超过显示黄灯，超过 900 秒或从未上报显示红灯；时间以 Hub 为准。没有日志变化时「上次同步 0 条」属正常现象。
@@ -188,6 +215,25 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 
 满额是按 API 等价美金估算的，模型构成、缓存命中率或价表变化也会带来波动，所以界面只提示「疑似」，请结合官方公告判断。修改单价后请「重算历史费用」，满额估算会随之更新。
 
+## 模型速率（tok/s）
+
+每轮的耗时统一按端到端口径记录：请求发出到响应完成，包含首字延迟。各工具的取法：
+
+- **Codex**：本次请求第一条输出之前的最近一条输入记录 → 对应的 `token_count` 事件，只在输出 Token 数与该事件一致时记录。
+- **Claude Code**：新版日志里的 `api-request` 时刻 → 该消息最后一个内容块；旧版日志没有请求时刻，记为空。
+- **DeepSeek Harness**：同一 turn / step 的 `step/start` → `assistant/message`，重试时重新计时；上下文压缩按 `compactionId` 配对。
+- **Antigravity**：生成元数据里的「等待首字」与「生成」两段时长之和。
+
+统计时只取输出不少于 20 Token、单轮速率在 0.5–2000 tok/s 之间的轮次。主展示值是加权平均 `Σ输出 Token ÷ Σ耗时`，悬停可看单轮速率的中位数、有效样本数与总输出；样本少于 10 轮时标注「样本少」。概览和详情的速率都随工具、节点、模型筛选变化。
+
+升级前已入库的轮次没有耗时，可在每台节点上运行一次回填（只补空缺的耗时，不改动断点、用量与已有值）：
+
+```bash
+set -a && . ~/.config/llm-monitor/collector.env && set +a && .venv/bin/python collector.py --backfill-durations
+```
+
+Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --backfill-durations`。
+
 ## 联机排行榜
 
 「排行榜」页按自然月（Hub 时区）比较联机成员的**本月等效美金**、**回本倍数**或**总 Token**，可切换月份、按单个工具筛选。前三名带名次徽章，自己的行高亮；每行有四家工具的消耗结构条（悬停或点按看各工具美金与 Token）、与第一名和与自己的差额、回本倍数和最后同步时间。
@@ -195,6 +241,7 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 开启方法：「排行榜 → 联机设置」。
 
 - **作为房主**：开启联机后自动生成房间密钥，点「复制邀请信息」把「房间地址 + 密钥」发给好友。房间地址默认取当前页面地址；好友不在同一内网时，请改成公网地址并按上文配置反向代理的联机入口。房主可以在设置里移除成员；对方仍持有密钥时会在下次同步重新出现，如需拒绝请「重置密钥」。
+- **好友免登录观看**：房主的联机设置里有「好友免登录观看链接」（`<房间地址>/board#token=<房间密钥>`）。对方打开后只看到只读榜单（可切月份、口径、工具和深浅色），没有导航、节点状态和任何设置；密钥从地址栏移除，只保存在当前标签页。公网访问需要按上文放行 `/board` 与 public 接口。这个链接里就是房间密钥，拿到的人也能以成员身份加入房间（不能冒充他人），只发给信任的朋友；「重置密钥」后旧链接立即失效。
 - **加入好友房间**：粘贴好友发来的邀请文字（自动填好地址与密钥），点「保存并测试连通性」。之后 Hub 在后台每 5 分钟（可改为 15 分钟或 1 小时）推送一次本机最近 3 个自然月的汇总，同时拉回房间榜单；页面上的「立即同步」会马上推送一次。换房间或切换模式时会清空旧房间的成员记录。
 
 联机只交换这些字段：成员标识（随机生成）、昵称、月份、等效美金、Token、各工具的美金与 Token、月费与回本倍数（可在设置里关闭公开）、更新时间。房主按严格的字段白名单校验，多出任何字段（如项目名、会话 ID、主机名）整条拒收；单次请求体不超过 16 KiB、最多 3 个月；每个来源每分钟最多 30 次；房间最多 50 人；成员不能冒用房主的标识。房间密钥只用于 `/api/leaderboard/sync`，不能访问其他接口，也不能设置成与 API_KEY 相同。
@@ -249,10 +296,12 @@ Windows 节点更新文件后运行 `.venv\Scripts\python.exe collector.py --bac
 | `GET /api/leaderboard` | 联机配置与某月榜单，可选 `month=YYYY-MM`、`sort=cost\|roi\|tokens`、`tool=all\|codex\|…`；返回名次、与第一名和与自己的差额 |
 | `POST /api/leaderboard/config` | 修改昵称、模式（`host` / `client`）、房间地址与密钥、同步间隔、是否公开月费与回本倍数；`{"regenerate_token": true}` 重置房间密钥，`{"sync_now": true}` 立即同步，`{"remove_peer": "…"}` 房主移除成员 |
 | `DELETE /api/leaderboard/entries/{peer_id}` | 房主移除成员（直连使用） |
+| `GET /api/leaderboard/public` | **只读观看入口，只认请求头 `X-Room-Token`**，不需要 API_KEY。参数同 `GET /api/leaderboard`；只返回昵称、名次、月度美金与 Token、各工具美金与 Token、回本倍数和更新时间，不含成员标识、月费和任何配置。房间未开启返回 404，密钥错误返回 401，与同步入口分别限速 |
+| `GET /board` | 只读榜单页面（与主界面同一份 `index.html`） |
 | `POST /api/leaderboard/sync` | **联机入口，只认房间密钥**（`X-Room-Token` 或 `Authorization: Bearer <房间密钥>`），不接受也不需要 API_KEY。接收成员的月度汇总并返回同月份的整个房间榜单 |
-| `POST /api/ingest` | 采集端上报（仅内网直连使用） |
+| `POST /api/ingest` | 采集端上报（仅内网直连使用）。事件可带 `duration_ms`（非法值按空处理）；`durations` 列表只给已入库且耗时为空的轮次补值 |
 
-`tool` 取值为 `codex`、`claude_code`、`deepseek_harness`、`antigravity`。启用鉴权时，除 `/api/leaderboard/sync` 外的所有 API 请求都必须携带 Bearer 密钥。
+`tool` 取值为 `codex`、`claude_code`、`deepseek_harness`、`antigravity`。启用鉴权时，除 `/api/leaderboard/sync` 与 `/api/leaderboard/public` 外的所有 API 请求都必须携带 Bearer 密钥。`/api/summary` 与 `/api/tools/{tool}/detail` 的 `speed` 字段是按模型的速率统计。
 
 ## 前端开发
 

@@ -588,6 +588,19 @@
   .tbl .l {
     text-align: left;
   }
+  .tbl-tight thead th,
+  .tbl-tight tbody td {
+    padding-left: 7px;
+    padding-right: 7px;
+  }
+  .tbl-tight th:first-child,
+  .tbl-tight td:first-child {
+    padding-left: 12px;
+  }
+  .tbl-tight th:last-child,
+  .tbl-tight td:last-child {
+    padding-right: 12px;
+  }
   .tbl tbody tr.row-link {
     cursor: pointer;
     transition: background-color 0.12s;
@@ -1075,6 +1088,12 @@
   left: 0;
   bottom: calc(100% + 10px);
   min-width: 250px;
+}
+/* 模型速率：悬停明细显示在条目上方 */
+.speed-tip {
+  left: 8px;
+  bottom: calc(100% + 4px);
+  min-width: 220px;
 }
 .lb-invite {
   background: color-mix(in oklab, var(--surface-2) 70%, transparent);

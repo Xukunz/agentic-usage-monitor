@@ -260,7 +260,7 @@ function NodeCluster() {
 
 /* ───────────── 顶栏 ───────────── */
 
-function ThemeToggle() {
+export function ThemeToggle() {
   const dark = theme.value === "dark";
   return (
     <button

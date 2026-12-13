@@ -210,6 +210,22 @@ export function fmtDuration(seconds: number): string {
   return `${m} 分`;
 }
 
+/** 生成速率：≥ 100 取整，其余保留 1 位；非有限值显示 — */
+export function fmtRate(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  return v >= 100 ? nf.format(Math.round(v)) : v.toFixed(1);
+}
+
+/** 单轮耗时（毫秒）：<10 秒保留 1 位小数，<1 分钟取整秒，再长显示分秒 */
+export function fmtMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
+  const s = ms / 1000;
+  if (s < 10) return `${s.toFixed(1)} 秒`;
+  const whole = Math.round(s);
+  if (whole < 60) return `${whole} 秒`;
+  return `${Math.floor(whole / 60)} 分 ${String(whole % 60).padStart(2, "0")} 秒`;
+}
+
 /** 将长 ID 截成 96f7e8cc…c9c */
 export function shortId(id: string, head = 8, tail = 4): string {
   return id.length > head + tail + 1 ? `${id.slice(0, head)}…${id.slice(-tail)}` : id;

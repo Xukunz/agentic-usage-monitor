@@ -5,6 +5,7 @@ import {
   CircleCheck,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Link2,
   RefreshCw,
@@ -28,20 +29,20 @@ import type { LbConfig, LbEntry, LbMode, LbSort, LbTool, LeaderboardView, Tool }
 
 /* ───────────── 口径 ───────────── */
 
-const SORT_OPTIONS: SegOption<LbSort>[] = [
+export const SORT_OPTIONS: SegOption<LbSort>[] = [
   { value: "cost", label: "本月等效美金" },
   { value: "roi", label: "回本倍数" },
   { value: "tokens", label: "总 Token" },
 ];
 
-const TOOL_OPTIONS: SegOption<LbTool>[] = [
+export const TOOL_OPTIONS: SegOption<LbTool>[] = [
   { value: "all", label: "全部工具" },
   ...TOOLS.map((t) => ({ value: t as LbTool, label: TOOL_META[t].name, icon: <BrandIcon tool={t} size={13} /> })),
 ];
 
 const PREF = "kedu:lb";
 
-function readPref(): { sort: LbSort; tool: LbTool } {
+export function readPref(): { sort: LbSort; tool: LbTool } {
   try {
     const v = JSON.parse(localStorage.getItem(PREF) || "{}");
     return {
@@ -53,7 +54,7 @@ function readPref(): { sort: LbSort; tool: LbTool } {
   }
 }
 
-function savePref(p: { sort: LbSort; tool: LbTool }) {
+export function savePref(p: { sort: LbSort; tool: LbTool }) {
   try {
     localStorage.setItem(PREF, JSON.stringify(p));
   } catch {
@@ -63,20 +64,20 @@ function savePref(p: { sort: LbSort; tool: LbTool }) {
 
 const fmtX = (v: number | null | undefined) => (v == null ? "—" : `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)}x`);
 
-function fmtMetric(v: number | null | undefined, sort: LbSort): string {
+export function fmtMetric(v: number | null | undefined, sort: LbSort): string {
   if (v == null) return "—";
   if (sort === "roi") return fmtX(v);
   if (sort === "tokens") return fmtCompact(v);
   return fmtUsd(v);
 }
 
-function fmtGap(v: number, sort: LbSort): string {
+export function fmtGap(v: number, sort: LbSort): string {
   if (sort === "roi") return `${v >= 10 ? v.toFixed(1) : v.toFixed(2)}x`;
   if (sort === "tokens") return `${fmtCompact(v)} Token`;
   return fmtUsd(v);
 }
 
-function monthLabel(m: string, long = false) {
+export function monthLabel(m: string, long = false) {
   const [y, mo] = m.split("-");
   return long ? `${y} 年 ${Number(mo)} 月` : `${Number(mo)} 月`;
 }
@@ -94,6 +95,15 @@ function readInviteUrl() {
   } catch {
     return pageBase();
   }
+}
+
+/**
+ * 好友免登录观看链接：房间地址同级的 board 页。房间密钥放在 # 片段里，
+ * 浏览器不会把片段发给服务器，因此不会出现在网关或 Hub 的访问日志中。
+ */
+export function boardLink(base: string, token: string) {
+  const root = base.trim().replace(/[?#].*$/, "").replace(/index\.html$/, "");
+  return `${root.endsWith("/") ? root : root + "/"}board#token=${encodeURIComponent(token)}`;
 }
 
 function inviteText(url: string, token: string) {
@@ -228,7 +238,7 @@ function RoiChip({ e }: { e: LbEntry }) {
   );
 }
 
-function Row({ e, list, sort, tool, scale }: { e: LbEntry; list: LbEntry[]; sort: LbSort; tool: LbTool; scale: number }) {
+export function Row({ e, list, sort, tool, scale }: { e: LbEntry; list: LbEntry[]; sort: LbSort; tool: LbTool; scale: number }) {
   return (
     <li class={`lb-row ${e.is_self ? "lb-self" : ""}`} data-rank={e.rank ?? undefined}>
       <div class="lb-c-rank">
@@ -240,9 +250,10 @@ function Row({ e, list, sort, tool, scale }: { e: LbEntry; list: LbEntry[]; sort
             {e.display_name}
           </span>
           {e.is_self && <span class="chip lb-me !h-5 !px-1.5 !text-[11px]">我</span>}
+          {e.is_host && <span class="chip !h-5 !px-1.5 !text-[11px]">房主</span>}
         </div>
         <div class="mt-0.5 truncate text-[11.5px] text-ink-3">
-          {fmtCompact(e.total_tokens)} Token · {e.is_self ? "本机实时" : <>同步于 <Ago at={e.updated_at} /></>}
+          {fmtCompact(e.total_tokens)} Token · {e.is_self ? "本机实时" : e.is_host ? "实时汇总" : <>同步于 <Ago at={e.updated_at} /></>}
         </div>
       </div>
       <div class="lb-c-bar">
@@ -444,7 +455,7 @@ function SettingsBody({ v, onClose }: { v: LeaderboardView; onClose: () => void 
                   <button type="button" class="btn btn-ghost btn-icon btn-sm" aria-label={reveal ? "隐藏密钥" : "显示密钥"} onClick={() => setReveal((x) => !x)}>
                     {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
                   </button>
-                  <CopyButton text={hostToken} what="房间密钥" />
+                  <CopyButton text={hostToken} what="房间密钥" preview={tokenShown} />
                 </div>
                 <div class="mt-3 grid gap-3">
                   <Field label="邀请地址" hint="好友的 Hub 要能访问这个地址；不在同一内网时请填写公网地址。">
@@ -498,6 +509,20 @@ function SettingsBody({ v, onClose }: { v: LeaderboardView; onClose: () => void 
                       <RefreshCw size={13} /> 重置密钥
                     </button>
                   )}
+                </div>
+                <div class="mt-4 border-t border-line pt-3">
+                  <div class="flex items-center gap-1.5 text-[12px] font-medium text-ink-2">
+                    <Globe size={13} /> 好友免登录观看链接
+                  </div>
+                  <div class="mt-2 flex items-center gap-2 rounded-lg border border-line bg-surface-2 py-1.5 pr-1.5 pl-3">
+                    <code class="min-w-0 flex-1 truncate font-mono text-[12px] text-ink-2" title="链接末尾 #token= 之后即房间密钥">
+                      {boardLink(inviteUrl, "") + tokenShown}
+                    </code>
+                    <CopyButton text={boardLink(inviteUrl, hostToken)} what="好友免登录观看链接" preview={boardLink(inviteUrl, "") + tokenShown} />
+                  </div>
+                  <p class="m-0 mt-1.5 text-[11.5px] leading-relaxed text-ink-4">
+                    好友打开即可只读查看本房间的月度榜单，无需登录、无需安装刻度。链接里含房间密钥（持有者也能以成员身份加入房间），请只发给信任的人；重置密钥后旧链接立即失效。
+                  </p>
                 </div>
               </>
             ) : (
@@ -624,7 +649,7 @@ function SettingsBody({ v, onClose }: { v: LeaderboardView; onClose: () => void 
 
 /* ───────────── 页面 ───────────── */
 
-function MonthStepper({ months, value, onChange }: { months: string[]; value: string; onChange: (m: string) => void }) {
+export function MonthStepper({ months, value, onChange }: { months: string[]; value: string; onChange: (m: string) => void }) {
   const i = months.indexOf(value);
   const older = i >= 0 && i < months.length - 1 ? months[i + 1] : null;
   const newer = i > 0 ? months[i - 1] : null;
@@ -679,7 +704,7 @@ function InviteCard({ v, onSettings }: { v: LeaderboardView; onSettings: () => v
   );
 }
 
-function BoardSkeleton() {
+export function BoardSkeleton() {
   return (
     <div class="card mt-3 p-4">
       {[0, 1, 2, 3].map(() => (

@@ -59,6 +59,26 @@ export interface ToolQuota {
   groups?: QuotaGroup[];
 }
 
+/* ───────────── 模型生成速率（hub.SpeedAcc） ───────────── */
+
+export interface SpeedRow {
+  tool: Tool;
+  model: string;
+  /** 加权平均：Σ输出 Token ÷ Σ耗时（秒） */
+  rate: number;
+  /** 有效轮次单轮速率的中位数 */
+  median: number;
+  samples: number;
+  output_tokens: number;
+  seconds: number;
+}
+
+export interface SpeedStats {
+  models: SpeedRow[];
+  min_output_tokens: number;
+  rate_range: [number, number];
+}
+
 export interface Summary {
   timezone: string;
   date: string;
@@ -75,6 +95,7 @@ export interface Summary {
   refresh_at: number;
   nodes: NodeInfo[];
   server_time: string;
+  speed?: SpeedStats;
 }
 
 export interface WindowRecord {
@@ -140,6 +161,7 @@ export interface Detail {
   refresh_at: number;
   server_time: string;
   nodes: NodeInfo[];
+  speed?: SpeedStats;
 }
 
 export interface SessionRow extends Agg {
@@ -168,6 +190,8 @@ export interface EventRow {
   cache_write_tokens: number;
   pricing_tier: string;
   cost_usd: number | null;
+  /** 单轮生成耗时（请求发出 → 响应完成，毫秒）；旧日志或旧采集端为 null */
+  duration_ms?: number | null;
 }
 
 export interface PriceEntry {
@@ -427,6 +451,8 @@ export interface LbEntry {
   monthly_fee_usd: number | null;
   roi: number | null;
   updated_at: string;
+  /** 访客只读榜单里标记房主（访客没有「我」） */
+  is_host?: boolean;
   /** 当前排序口径下的数值；未参与排名时为 null */
   value: number | null;
   rank: number | null;
@@ -471,4 +497,35 @@ export interface LeaderboardView {
   server_time: string;
   timezone: string;
   sync?: LbSync | null;
+}
+
+/* ───────────── 访客只读榜单（GET leaderboard/public，凭房间密钥） ───────────── */
+
+export interface PublicLbEntry {
+  /** 成员标识的不可逆短哈希，仅作列表 key */
+  key: string;
+  display_name: string;
+  is_host: boolean;
+  month: string;
+  total_cost_usd: number;
+  total_tokens: number;
+  by_tool: Partial<Record<Tool, LbToolUsage>>;
+  roi: number | null;
+  updated_at: string;
+  value: number | null;
+  rank: number | null;
+  gap_to_first?: number;
+}
+
+export interface PublicBoard {
+  host: string;
+  month: string;
+  current_month: string;
+  months: string[];
+  sort: LbSort;
+  tool: LbTool;
+  members: number;
+  entries: PublicLbEntry[];
+  unranked: PublicLbEntry[];
+  server_time: string;
 }

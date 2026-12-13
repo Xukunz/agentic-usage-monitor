@@ -30,9 +30,11 @@ import {
   fmtAgo,
   fmtCompact,
   fmtDayLabel,
+  fmtDuration,
   fmtInt,
   fmtMonthLabel,
   fmtPct,
+  fmtRate,
   fmtShortDay,
   fmtUsd,
   hubDayFraction,
@@ -53,7 +55,7 @@ import {
   TOOLS,
   isTool,
 } from "../lib/tools";
-import type { Agg, Detail, Summary, Tool, ToolQuota } from "../lib/types";
+import type { Agg, Detail, SpeedRow, Summary, Tool, ToolQuota } from "../lib/types";
 
 const enc = encodeURIComponent;
 export const summaryKey = (m: string) => (m ? `summary?machine_id=${enc(m)}` : "summary");
@@ -485,6 +487,116 @@ function SavingBadge({ t }: { t: Agg }) {
   );
 }
 
+/* ───────────── 模型生成速率 ───────────── */
+
+/** 少于这么多有效轮次时标注「样本少」 */
+const FEW_SAMPLES = 10;
+const SPEED_ROWS = 8;
+
+function SpeedItem({ r, top }: { r: SpeedRow; top: number }) {
+  const [open, setOpen] = useState(false);
+  const meta = TOOL_META[r.tool];
+  return (
+    <li
+      class="relative -mx-2 rounded-lg px-2 py-2 outline-none transition-colors hover:bg-surface-2 focus-visible:bg-surface-2"
+      tabIndex={0}
+      aria-label={`${r.model}（${meta.name}）加权平均 ${fmtRate(r.rate)} tok/s，中位数 ${fmtRate(r.median)} tok/s，${r.samples} 轮有效样本`}
+      onPointerEnter={(ev) => ev.pointerType === "mouse" && setOpen(true)}
+      onPointerLeave={(ev) => ev.pointerType === "mouse" && setOpen(false)}
+      onPointerUp={(ev) => ev.pointerType !== "mouse" && setOpen((o) => !o)}
+      onFocus={(ev) => (ev.currentTarget as HTMLElement).matches(":focus-visible") && setOpen(true)}
+      onBlur={() => setOpen(false)}
+    >
+      <div class="flex items-center justify-between gap-3 text-[12.5px]">
+        <span class="flex min-w-0 items-center gap-2">
+          <BrandIcon tool={r.tool} size={12} />
+          <span class="truncate font-mono text-[12px]">{r.model}</span>
+          {r.samples < FEW_SAMPLES && <span class="chip !h-[18px] flex-none !px-1.5 !text-[10.5px] text-ink-3">样本少</span>}
+        </span>
+        <span class="flex flex-none items-baseline tabular-nums">
+          <b class="text-[13.5px] font-semibold">{fmtRate(r.rate)}</b>
+          <span class="ml-1 text-[11px] text-ink-3">tok/s</span>
+          <span class="ml-2 inline-block w-[58px] text-right text-[11.5px] text-ink-3">{fmtInt(r.samples)} 轮</span>
+        </span>
+      </div>
+      <div class="mt-1.5">
+        <RankBar ratio={top > 0 ? r.rate / top : 0} color={meta.color} height={5} />
+      </div>
+      {open && (
+        <div class="chart-tip speed-tip" role="tooltip">
+          <div class="flex items-center gap-1.5 text-[12px] font-semibold">
+            <BrandIcon tool={r.tool} size={12} />
+            {meta.name}
+          </div>
+          <div class="mt-0.5 truncate font-mono text-[11.5px] text-ink-2">{r.model}</div>
+          <div class="mt-2 grid gap-1 border-t border-line pt-2 text-[12px]">
+            {(
+              [
+                ["加权平均", `${fmtRate(r.rate)} tok/s`],
+                ["中位数", `${fmtRate(r.median)} tok/s`],
+                ["有效样本", `${fmtInt(r.samples)} 轮`],
+                ["总输出", `${fmtCompact(r.output_tokens)} Token`],
+                ["总生成耗时", fmtDuration(r.seconds)],
+              ] as const
+            ).map(([k, v]) => (
+              <div class="flex justify-between gap-3">
+                <span class="text-ink-3">{k}</span>
+                <b class="font-semibold tabular-nums">{v}</b>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </li>
+  );
+}
+
+function SpeedCard({ s }: { s: Summary | undefined }) {
+  const [all, setAll] = useState(false);
+  const sp = s?.speed;
+  const rows = sp?.models ?? [];
+  const top = rows.reduce((a, r) => Math.max(a, r.rate), 0);
+  const samples = rows.reduce((a, r) => a + r.samples, 0);
+  const shown = all ? rows : rows.slice(0, SPEED_ROWS);
+  return (
+    <div class="card mt-3 p-4 sm:p-5 md:mt-4">
+      <CardHeader
+        icon={<Gauge size={15} />}
+        title="模型平均速率"
+        subtitle="tok/s · 输出 Token ÷ 生成耗时（请求发出 → 响应完成，含首字延迟）"
+        actions={sp && rows.length > 0 ? <span class="text-[12px] text-ink-3">{fmtInt(samples)} 轮有效样本</span> : undefined}
+      />
+      {!s ? (
+        <div class="mt-4 grid gap-x-8 gap-y-3 lg:grid-cols-2">
+          {[0, 1, 2, 3].map(() => (
+            <Skeleton class="h-9 w-full" />
+          ))}
+        </div>
+      ) : rows.length === 0 ? (
+        <Empty compact icon={<Gauge size={19} strokeWidth={1.7} />} title="暂无速率样本" desc="采集端会随每轮用量上报生成耗时；历史日志可运行一次 collector.py --backfill-durations 回填。" />
+      ) : (
+        <>
+          <ul class="m-0 mt-3 grid list-none gap-x-8 p-0 lg:grid-cols-2">
+            {shown.map((r) => (
+              <SpeedItem key={`${r.tool}:${r.model}`} r={r} top={top} />
+            ))}
+          </ul>
+          <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-3">
+            <span>
+              只统计输出 ≥ {sp!.min_output_tokens} Token、单轮 {sp!.rate_range[0]}–{fmtInt(sp!.rate_range[1])} tok/s 的轮次；悬停查看中位数与总量。
+            </span>
+            {rows.length > SPEED_ROWS && (
+              <button type="button" class="btn btn-ghost btn-sm" onClick={() => setAll((x) => !x)}>
+                {all ? "收起" : `显示全部 ${rows.length} 个模型`}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 /* ───────────── 账号额度 ───────────── */
 
 function QuotaCard({ tool, q, month, wide }: { tool: Tool; q: ToolQuota | undefined; month?: { cost_usd: number; unpriced: number }; wide?: boolean }) {
@@ -687,6 +799,7 @@ export function Overview() {
             </Dim>
             <Distribution s={s} m={m} />
           </div>
+          <SpeedCard s={s} />
           <ValueCompare />
           <QuotaSection s={s} refetchKey={summaryKey(machine)} />
           <HistoryTable s={s} />

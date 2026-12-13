@@ -62,6 +62,8 @@ def test_bundle_only_calls_gateway_whitelisted_endpoints():
         assert path not in js, path
     assert "/subscription" in js
     assert "leaderboard/config" in js and "leaderboard?" in js
+    # 好友免登录观看只调用 leaderboard/public，并通过 X-Room-Token 请求头携带房间密钥
+    assert "leaderboard/public?" in js and "X-Room-Token" in js
 
 
 def test_hub_serves_bundle(tmp_path, monkeypatch):

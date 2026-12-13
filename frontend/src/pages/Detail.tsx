@@ -41,6 +41,7 @@ import {
   fmtMonthLabel,
   fmtPct,
   fmtPercent,
+  fmtRate,
   fmtShortDay,
   fmtUsd,
   hubDayFraction,
@@ -811,6 +812,8 @@ function ModelShare({ d, tool, m }: { d: Detail; tool: Tool; m: Metric }) {
     return s === 2 ? "var(--m3-ink)" : s === 3 ? "var(--m4-ink)" : "#fff";
   };
   const total = rows.reduce((a, r) => a + r.v, 0);
+  // 有有效样本的模型附带平均生成速率（hub.SpeedAcc：加权平均，悬停看中位数）
+  const speed = new Map((d.speed?.models ?? []).map((r) => [r.model, r]));
   return (
     <div class="card flex flex-col p-4 sm:p-5">
       <CardHeader icon={<Layers size={15} />} title="模型占比" subtitle={`历史累计 · ${rows.length} 个模型`} />
@@ -837,9 +840,20 @@ function ModelShare({ d, tool, m }: { d: Detail; tool: Tool; m: Metric }) {
                     <b class="flex-none text-[13px] font-semibold">{metricShort(r.v, m)}</b>
                   </div>
                   <div class="mt-0.5 flex items-center justify-between gap-2 text-[11.5px] text-ink-3">
-                    <span>
-                      {m === "cost" ? `${fmtCompact(r.a.tokens)} Token` : fmtUsd(r.a.cost_usd)} · {fmtInt(r.a.events)} 轮
-                      {r.a.unpriced > 0 && <span class="text-warn"> · {r.a.unpriced} 轮待定价</span>}
+                    <span class="flex min-w-0 flex-wrap items-center gap-x-1.5">
+                      <span>
+                        {m === "cost" ? `${fmtCompact(r.a.tokens)} Token` : fmtUsd(r.a.cost_usd)} · {fmtInt(r.a.events)} 轮
+                        {r.a.unpriced > 0 && <span class="text-warn"> · {r.a.unpriced} 轮待定价</span>}
+                      </span>
+                      {speed.has(r.name) && (
+                        <span
+                          class="chip !h-[18px] !gap-1 !px-1.5 !text-[10.5px] tabular-nums"
+                          title={`加权平均 ${fmtRate(speed.get(r.name)!.rate)} tok/s · 中位数 ${fmtRate(speed.get(r.name)!.median)} tok/s · ${fmtInt(speed.get(r.name)!.samples)} 轮有效样本`}
+                        >
+                          <Gauge size={10} />
+                          {fmtRate(speed.get(r.name)!.rate)} tok/s
+                        </span>
+                      )}
                     </span>
                     <span class="font-medium text-ink-2">{fmtPct(total ? r.v / total : 0)}</span>
                   </div>

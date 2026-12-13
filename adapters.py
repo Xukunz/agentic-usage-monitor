@@ -26,6 +26,39 @@ def iso(t):
     return t.astimezone(UTC).isoformat(timespec="microseconds")
 
 
+# 单轮生成耗时：请求发出 → 响应完成（端到端，含首字延迟）。超过 2 小时或非正数视为不可靠。
+MAX_DURATION_MS = 2 * 3600 * 1000
+
+
+def epoch(t):
+    """时间戳（ISO 字符串、秒或毫秒）→ Unix 秒；无法解析时返回 None。"""
+    if isinstance(t, bool) or t is None:
+        return None
+    if isinstance(t, (int, float)):
+        return t / 1000 if t > 1e11 else float(t)
+    try:
+        d = datetime.fromisoformat(t)
+    except (TypeError, ValueError):
+        return None
+    return d.timestamp() if d.tzinfo else None
+
+
+def span_ms(start, end):
+    """两个时间戳之间的毫秒数；缺失、倒挂或过长时返回 None，绝不猜测。"""
+    a, b = epoch(start), epoch(end)
+    if a is None or b is None:
+        return None
+    return clean_ms((b - a) * 1000)
+
+
+def clean_ms(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(v) if 0 < v <= MAX_DURATION_MS else None
+
+
 def project(path):
     return unquote(str(path or "")).replace("\\", "/").rstrip("/").split("/")[-1] or "—"
 
@@ -78,7 +111,7 @@ class Adapter:
         for root, pattern in self.sources():
             yield from root.rglob(pattern)
 
-    def event(self, c, key, t, i, o, r=0, w=0):
+    def event(self, c, key, t, i, o, r=0, w=0, duration_ms=None):
         return {
             "tool": self.tool,
             "session_id": c["session"],
@@ -90,6 +123,7 @@ class Adapter:
             "output_tokens": o,
             "cache_read_tokens": r,
             "cache_write_tokens": w,
+            "duration_ms": duration_ms,
         }
 
     def scan(self, path, c):
@@ -129,6 +163,37 @@ class Adapter:
                     c["invalid"] = c.get("invalid", 0) + 1
 
 
+# Codex 日志里属于模型输出流的条目；其余 response_item 是输入（工具输出、用户/开发者消息等）
+CODEX_OUTPUT = {
+    "reasoning",
+    "function_call",
+    "custom_tool_call",
+    "web_search_call",
+    "local_shell_call",
+    "tool_search_call",
+    "image_generation_call",
+}
+
+
+def codex_role(x, p):
+    """'in'：触发下一次采样请求的输入；'out'：模型输出流；None：与计时无关。"""
+    kind = x.get("type")
+    if kind in ("turn_context", "session_meta", "compacted"):
+        return "in"
+    if kind == "event_msg":
+        return "in" if p.get("type") in ("task_started", "user_message") else None
+    if kind != "response_item":
+        return None
+    k = p.get("type") or ""
+    if k == "message":
+        return "out" if p.get("role") == "assistant" else "in"
+    if k in CODEX_OUTPUT:
+        return "out"
+    if k.endswith("_output") or k in ("agent_message", "compaction"):
+        return "in"
+    return None
+
+
 class Codex(Adapter):
     tool = "codex"
 
@@ -136,8 +201,27 @@ class Codex(Adapter):
         root = Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
         return [(root / d, "*.jsonl") for d in ("sessions", "archived_sessions")]
 
+    def timing(self, x, p, c):
+        """一次采样请求 = 最近一条输入 → token_usage_record（响应完成）。
+
+        第一条输出出现时锁定起点，流式输出期间到达的输入（并行工具、子代理消息）不会挪动起点；
+        没有 token_usage_record 的旧版日志不产生耗时。
+        """
+        role = codex_role(x, p)
+        stamp = x.get("timestamp")
+        if role == "in":
+            c["t_in"] = stamp
+        elif role == "out" and "t_req" not in c:
+            c["t_req"] = c.get("t_in")
+        if x.get("type") == "token_usage_record":
+            start = c.pop("t_req", None)
+            out = (p.get("usage") or {}).get("output_tokens")
+            c["t_done"] = [span_ms(start, stamp), out]
+            c["t_in"] = stamp
+
     def parse(self, x, c, path):
         p = x.get("payload") or {}
+        self.timing(x, p, c)
         if x["type"] == "session_meta":
             c.update(
                 session=p.get("id") or p["session_id"], project=project(p.get("cwd"))
@@ -187,6 +271,8 @@ class Codex(Adapter):
         r = u.get("cached_input_tokens", 0)
         w = u.get("cache_write_input_tokens", 0)
         c.setdefault("session", path.stem)
+        # 只认与本轮用量完全对应的那次响应的耗时
+        done = c.pop("t_done", None) or [None, None]
         return self.event(
             c,
             t + ":" + str((total or {}).get("total_tokens", "")),
@@ -195,6 +281,7 @@ class Codex(Adapter):
             u["output_tokens"],
             r,
             w,
+            done[0] if done[1] == u["output_tokens"] else None,
         )
 
 
@@ -211,6 +298,13 @@ class Claude(Adapter):
         ]
 
     def parse(self, x, c, path):
+        if x.get("type") == "api-request" and x.get("id") and x.get("timestamp"):
+            # 新版 Claude Code 记录每次请求的发出时刻，助手消息用 requestRef 指回它；只保留最近几条
+            reqs = c.setdefault("requests", {})
+            reqs[str(x["id"])] = x["timestamp"]
+            while len(reqs) > 8:
+                reqs.pop(next(iter(reqs)))
+            return
         if x.get("type") != "assistant":
             return
         m = x["message"]
@@ -235,6 +329,8 @@ class Claude(Adapter):
             u["output_tokens"],
             u.get("cache_read_input_tokens", 0),
             u.get("cache_creation_input_tokens", 0),
+            # 同一条消息分多块写入，最后一块的时间即响应完成时刻；旧版日志没有请求时刻，记为 None
+            span_ms((c.get("requests") or {}).get(x.get("requestRef")), x["timestamp"]),
         )
 
 
@@ -251,16 +347,28 @@ class DeepSeek(Adapter):
 
     def parse(self, x, c, path):
         d = x.get("data") or x
-        if x.get("type") == "session":
+        kind = x.get("type")
+        if kind == "session":
             c.update(session=x["id"], project=project(x.get("cwd")))
-        if x.get("type") == "request/context":
+        if kind == "request/context":
             c["model"] = d["model"]
+        # 每一步（一次模型请求）的开始时刻；重试时从重试开始重新计时
+        if kind in ("step/start", "llm/retry-started"):
+            c["step"] = [d.get("turn"), d.get("step"), x.get("time")]
+        elif kind == "compaction/start":
+            c["step"] = ["compaction", d.get("compactionId"), x.get("time")]
         u = d.get("usage")
         if not u:
             return
         c.setdefault("session", x.get("sessionId") or path.parent.name)
         ctx = {**c, "model": d.get("model") or c.get("model")}
         t = x.get("time") or x["timestamp"]
+        key = (
+            ["compaction", d.get("compactionId")]
+            if kind == "compaction/summary"
+            else [d.get("turn"), d.get("step")]
+        )
+        step = c.get("step") or [None, None, None]
         return self.event(
             ctx,
             x.get("seq", x.get("id", t)),
@@ -269,6 +377,7 @@ class DeepSeek(Adapter):
             u["outputTokens"],
             u.get("cacheReadTokens", 0),
             u.get("cacheWriteTokens", 0),
+            span_ms(step[2], t) if key[1] is not None and step[:2] == key else None,
         )
 
 
@@ -303,6 +412,19 @@ def fields(b):
         if i > len(b):
             raise ValueError("truncated")
     return out
+
+
+def pb_seconds(b):
+    """google.protobuf.Duration（1 = 秒，2 = 纳秒）→ 秒；缺失或损坏时返回 None。"""
+    if not b:
+        return None
+    try:
+        f = fields(b)
+    except (ValueError, IndexError):
+        return None
+    if not isinstance(f.get(1, 0), int) or not isinstance(f.get(2, 0), int):
+        return None
+    return f.get(1, 0) + f.get(2, 0) / 1e9
 
 
 def readonly(path):
@@ -364,6 +486,13 @@ class Antigravity(Adapter):
                 c["model"] = meta.get(19, b"").decode() or "agy-" + str(
                     u.get(1, "unknown")
                 )
+                # 11：步骤创建 → 首个 Token；12：首个 Token → 生成完成。两段之和即端到端耗时
+                wait, gen = pb_seconds(meta.get(11)), pb_seconds(meta.get(12))
+                took = (
+                    clean_ms((wait + gen) * 1000)
+                    if wait is not None and gen is not None
+                    else None
+                )
                 # Packed step IDs point to the generating step and dependent tool steps.
                 ids = g.get(2, b"")
                 i = 0
@@ -381,6 +510,7 @@ class Antigravity(Adapter):
                         u.get(3, 0),
                         u.get(5, 0),
                         u.get(4, 0),
+                        took,
                     )
                     break
 
@@ -407,6 +537,7 @@ class Antigravity(Adapter):
             u["output_tokens"],
             u.get("cache_read_tokens", 0),
             u.get("cache_write_tokens", 0),
+            clean_ms(x.get("duration_ms")),
         )
 
 

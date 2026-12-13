@@ -68,6 +68,10 @@ def post(events, quotas, count):
         qcut = max(0, split - len(events))
         post(events[:split], quotas[:qcut], count - len(events[split:]))
         return post(events[split:], quotas[qcut:], count)
+    return send(body)
+
+
+def send(body):
     req = urllib.request.Request(
         HUB + "/api/ingest",
         body,
@@ -261,6 +265,48 @@ def backfill_quotas():
     print("backfilled", len(quotas), "snapshots", flush=True)
 
 
+def backfill_durations():
+    """一次性回填：从头读取本机全部日志，只上报每轮的生成耗时，不改动断点、Token 与费用。
+
+    Hub 只补齐已入库且耗时为空的轮次，找不到的轮次直接跳过，重复回填是幂等的。
+    """
+    found = {}
+    for a in ADAPTERS:
+        for path in a.files():
+            c = {"byte_offset": 0}
+            try:
+                for e in a.scan(path, c):
+                    if e.get("duration_ms") is not None:
+                        # 同一轮被多次写入时（如 Claude 分块写入）以最后一次为准
+                        found[e["tool"], e["session_id"], e["event_id"]] = e[
+                            "duration_ms"
+                        ]
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                IndexError,
+                sqlite3.Error,
+                zstandard.ZstdError,
+            ) as ex:
+                print(a.tool, "backfill", type(ex).__name__, flush=True)
+    items = [
+        {"tool": t, "session_id": s, "event_id": k, "duration_ms": d}
+        for (t, s, k), d in found.items()
+    ]
+    filled = 0
+    for i in range(0, len(items), MAX_RECORDS):
+        data = {
+            "machine_id": MACHINE,
+            "os": platform.system(),
+            "durations": items[i : i + MAX_RECORDS],
+        }
+        r = send(json.dumps(data, separators=(",", ":")).encode())
+        filled += int(r.get("durations") or 0)
+    print("backfilled", filled, "durations from", len(items), "rounds", flush=True)
+
+
 if __name__ == "__main__":
     if os.name == "nt" and not sys.stdout:
         STATE.parent.mkdir(exist_ok=True, parents=True)
@@ -275,10 +321,18 @@ if __name__ == "__main__":
         action="store_true",
         help="从头读取本机 Codex 日志，回填历史额度快照后退出",
     )
+    parser.add_argument(
+        "--backfill-durations",
+        action="store_true",
+        help="从头读取本机全部日志，只补齐 Hub 中缺失的单轮生成耗时后退出",
+    )
     args = parser.parse_args()
-    if args.backfill_quotas:
+    if args.backfill_quotas or args.backfill_durations:
         try:
-            backfill_quotas()
+            if args.backfill_quotas:
+                backfill_quotas()
+            if args.backfill_durations:
+                backfill_durations()
         except SyncError as ex:
             raise SystemExit(f"backfill failed {ex}") from ex
         raise SystemExit(0)

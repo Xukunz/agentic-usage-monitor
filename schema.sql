@@ -2,7 +2,8 @@ PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS usage_events(
  id TEXT PRIMARY KEY, tool TEXT, machine_id TEXT, session_id TEXT, event_id TEXT,
  project_name TEXT, model TEXT, timestamp TEXT, input_tokens INTEGER, output_tokens INTEGER,
- cache_read_tokens INTEGER, cache_write_tokens INTEGER, pricing_tier TEXT, cost_usd REAL);
+ cache_read_tokens INTEGER, cache_write_tokens INTEGER, pricing_tier TEXT, cost_usd REAL,
+ duration_ms REAL);
 CREATE INDEX IF NOT EXISTS by_tool ON usage_events(tool,timestamp);
 CREATE INDEX IF NOT EXISTS by_session ON usage_events(session_id);
 CREATE INDEX IF NOT EXISTS by_time ON usage_events(timestamp);

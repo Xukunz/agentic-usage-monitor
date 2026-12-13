@@ -2,9 +2,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import secrets
 import sqlite3
+import statistics
 import time
 import urllib.error
 import urllib.request
@@ -17,7 +19,7 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import (
     AwareDatetime,
@@ -99,6 +101,11 @@ async def lifespan(app):
             db.execute(
                 "alter table quota_snapshots add column quota_group text not null default ''"
             )
+        # 单轮生成耗时（毫秒，可空）：旧库平滑加列，历史行保持 NULL，不丢数据
+        if "duration_ms" not in {
+            r["name"] for r in db.execute("pragma table_info(usage_events)")
+        }:
+            db.execute("alter table usage_events add column duration_ms real")
         pricing.init_prices(db)
         seed_plans(db, datetime.now(UTC))
         lb_config(db)
@@ -117,12 +124,16 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+# 只认房间密钥（在接口内校验）、不接受也不需要 API_KEY 的接口：联机同步与访客只读榜单
+LB_PUBLIC_PATH = "/api/leaderboard/public"
+ROOM_PATHS = (lb.SYNC_PATH, LB_PUBLIC_PATH)
+
+
 @app.middleware("http")
 async def auth(req: Request, call_next):
-    # 联机同步接口只认房间密钥（在接口内校验），不接受也不需要 API_KEY
     if (
         req.url.path.startswith("/api/")
-        and req.url.path != lb.SYNC_PATH
+        and req.url.path not in ROOM_PATHS
         and KEY
         and not secrets.compare_digest(
             req.headers.get("authorization", "").encode(), ("Bearer " + KEY).encode()
@@ -142,6 +153,16 @@ Count = Annotated[int, Field(ge=0, le=10**13)]
 Pct = Annotated[float, Field(ge=0, le=100)]
 
 
+MAX_DURATION_MS = 24 * 3600 * 1000
+
+
+def clean_duration(v):
+    """耗时只接受 (0, 24h] 的有限数值；其余（缺失、负数、NaN、字符串）一律视为未知，不拒收整批。"""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v) if math.isfinite(v) and 0 < v <= MAX_DURATION_MS else None
+
+
 class Event(BaseModel):
     tool: Tool
     session_id: str
@@ -153,6 +174,26 @@ class Event(BaseModel):
     output_tokens: Count
     cache_read_tokens: Count = 0
     cache_write_tokens: Count = 0
+    duration_ms: float | None = None
+
+    @field_validator("duration_ms", mode="before")
+    @classmethod
+    def _clean_duration(cls, v):
+        return clean_duration(v)
+
+
+class DurationFix(BaseModel):
+    """历史耗时回填：只补齐已入库、耗时仍为空的轮次，不改动 Token、费用与时间。"""
+
+    tool: Tool
+    session_id: str
+    event_id: str
+    duration_ms: float | None = None
+
+    @field_validator("duration_ms", mode="before")
+    @classmethod
+    def _clean_duration(cls, v):
+        return clean_duration(v)
 
 
 class Quota(BaseModel):
@@ -170,6 +211,7 @@ class Batch(BaseModel):
     os: str = "unknown"
     events: list[Event] = Field(default_factory=list, max_length=2000)
     quotas: list[Quota] = Field(default_factory=list)
+    durations: list[DurationFix] = Field(default_factory=list, max_length=2000)
     last_sync_count: Count | None = None
     sync_seconds: int | None = Field(None, ge=1, le=86400)
 
@@ -214,15 +256,16 @@ def ingest(b: Batch):
                 ).fetchone()
                 if existing:
                     e["session_id"] = existing[0]
-            uid = hashlib.sha256(
-                f"{item.tool}:{e['session_id']}:{item.event_id}".encode()
-            ).hexdigest()
+            uid = event_uid(item.tool, e["session_id"], item.event_id)
             tier, cost = pricing.quote(book, e)
+            # 旧版采集端不上报耗时：重复上报时保留已有的耗时，不会被 NULL 覆盖
             db.execute(
-                """insert into usage_events values(:id,:tool,:machine,:session_id,:event_id,:project_name,:model,:timestamp,:input_tokens,:output_tokens,:cache_read_tokens,:cache_write_tokens,:tier,:cost)
+                """insert into usage_events(id,tool,machine_id,session_id,event_id,project_name,model,timestamp,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,pricing_tier,cost_usd,duration_ms)
+   values(:id,:tool,:machine,:session_id,:event_id,:project_name,:model,:timestamp,:input_tokens,:output_tokens,:cache_read_tokens,:cache_write_tokens,:tier,:cost,:duration_ms)
    on conflict(id) do update set timestamp=excluded.timestamp,model=excluded.model,project_name=excluded.project_name,
    input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,cache_read_tokens=excluded.cache_read_tokens,
-   cache_write_tokens=excluded.cache_write_tokens,cost_usd=excluded.cost_usd,pricing_tier=excluded.pricing_tier
+   cache_write_tokens=excluded.cache_write_tokens,cost_usd=excluded.cost_usd,pricing_tier=excluded.pricing_tier,
+   duration_ms=coalesce(excluded.duration_ms,usage_events.duration_ms)
    where excluded.timestamp>=usage_events.timestamp""",
                 dict(e, id=uid, machine=b.machine_id, tier=tier, cost=cost),
             )
@@ -242,7 +285,35 @@ def ingest(b: Batch):
                     q.quota_group,
                 ),
             )
-        return {"count": len(events), "refresh": refresh_time(db)}
+        filled = fill_durations(db, b.durations)
+        return {"count": len(events), "refresh": refresh_time(db), "durations": filled}
+
+
+def event_uid(tool, session_id, event_id):
+    return hashlib.sha256(f"{tool}:{session_id}:{event_id}".encode()).hexdigest()
+
+
+def fill_durations(db, fixes):
+    """非破坏性回填：只写入耗时为空的已有轮次；找不到的轮次直接跳过。"""
+    filled = 0
+    for f in fixes:
+        if f.duration_ms is None:
+            continue
+        if f.tool == "claude_code":
+            # 与入库时一致：分叉日志里重复的助手消息归到最早入库的会话
+            row = db.execute(
+                "select id from usage_events where tool='claude_code' and event_id=?",
+                (f.event_id,),
+            ).fetchone()
+            uid = row[0] if row else None
+        else:
+            uid = event_uid(f.tool, f.session_id, f.event_id)
+        if uid:
+            filled += db.execute(
+                "update usage_events set duration_ms=? where id=? and duration_ms is null",
+                (f.duration_ms, uid),
+            ).rowcount
+    return filled
 
 
 @app.post("/api/refresh")
@@ -382,6 +453,65 @@ def add(acc, e):
         acc["off_peak"] += e["cost_usd"]
     if e["pricing_tier"] == "peak":
         acc["peak"] += e["cost_usd"]
+
+
+# ───────────── 模型生成速率（tok/s） ─────────────
+# 端到端口径：输出 Token ÷（请求发出 → 响应完成），含首字延迟。
+# 只纳入有耗时、输出 ≥ 20 Token、单轮速率落在 0.5–2000 tok/s 的轮次，避免极短回复与异常值失真。
+SPEED_MIN_OUTPUT = 20
+SPEED_RANGE = (0.5, 2000.0)
+
+
+def speed_sample(output_tokens, duration_ms):
+    """单轮速率（tok/s）；不满足抗噪条件时返回 None。"""
+    if not duration_ms or duration_ms <= 0 or (output_tokens or 0) < SPEED_MIN_OUTPUT:
+        return None
+    rate = output_tokens / (duration_ms / 1000)
+    return rate if SPEED_RANGE[0] <= rate <= SPEED_RANGE[1] else None
+
+
+class SpeedAcc:
+    """按（工具, 模型）累加有效样本：加权平均 = Σ输出 ÷ Σ耗时，另给中位数与样本数。"""
+
+    def __init__(self):
+        self.groups = {}
+
+    def add(self, e):
+        rate = speed_sample(e["output_tokens"], e["duration_ms"])
+        if rate is None:
+            return
+        g = self.groups.setdefault((e["tool"], e["model"]), [[], 0, 0.0])
+        g[0].append(rate)
+        g[1] += e["output_tokens"]
+        g[2] += e["duration_ms"] / 1000
+
+    def result(self):
+        models = [
+            {
+                "tool": tool,
+                "model": model,
+                "rate": out / sec,
+                "median": statistics.median(rates),
+                "samples": len(rates),
+                "output_tokens": out,
+                "seconds": sec,
+            }
+            for (tool, model), (rates, out, sec) in self.groups.items()
+            if sec > 0
+        ]
+        models.sort(key=lambda r: (-r["rate"], r["model"]))
+        return {
+            "models": models,
+            "min_output_tokens": SPEED_MIN_OUTPUT,
+            "rate_range": list(SPEED_RANGE),
+        }
+
+
+def speed_stats(rows):
+    acc = SpeedAcc()
+    for e in rows:
+        acc.add(e)
+    return acc.result()
 
 
 def node_list(db, now):
@@ -1080,11 +1210,13 @@ def tool_usage(db, tool, machine_id, now):
         "week_end": (monday + timedelta(days=6)).isoformat(),
     }
     where, args = filters(tool, machine_id, "")
+    speed = SpeedAcc()
     for e in db.execute(
         "select * from usage_events" + where + " order by timestamp", args
     ):
         day = datetime.fromisoformat(e["timestamp"]).astimezone(TZ).date()
         add(result["total"], e)
+        speed.add(e)
         for group, key in [
             ("daily", day.isoformat()),
             ("weekly", (day - timedelta(days=day.weekday())).isoformat()),
@@ -1104,6 +1236,7 @@ def tool_usage(db, tool, machine_id, now):
         refresh_at=refresh_time(db) + 300,
         server_time=iso(now),
         nodes=node_list(db, now),
+        speed=speed.result(),
     )
     return result
 
@@ -1131,6 +1264,7 @@ def summary(tool: str = "", machine_id: str = "", model: str = ""):
         "model": {},
         "quota_month": {},
     }
+    speed = SpeedAcc()
     with connect() as db:
         db.execute("begin")
         for e in db.execute(
@@ -1138,6 +1272,7 @@ def summary(tool: str = "", machine_id: str = "", model: str = ""):
         ):
             d = datetime.fromisoformat(e["timestamp"]).astimezone(TZ).date().isoformat()
             add(result["total"], e)
+            speed.add(e)
             for group, key in [
                 ("daily", d),
                 ("monthly", d[:7]),
@@ -1161,7 +1296,9 @@ def summary(tool: str = "", machine_id: str = "", model: str = ""):
             (iso(start), iso(now)),
         ):
             result["quota_month"][r[0]] = {"cost_usd": r[1] or 0, "unpriced": r[2]}
-        result.update(nodes=node_list(db, now), server_time=iso(now))
+        result.update(
+            nodes=node_list(db, now), server_time=iso(now), speed=speed.result()
+        )
     return result
 
 
@@ -1297,6 +1434,14 @@ def lb_rows(db, months):
 
 def lb_self(db, cfg, months, now):
     """按本机数据重算自己在这些自然月的汇总并写入榜单。"""
+    out = lb_self_entries(db, cfg, months, now)
+    for e in out:
+        lb_upsert(db, e, True)
+    return out
+
+
+def lb_self_entries(db, cfg, months, now):
+    """按本机数据计算自己在这些自然月的汇总（只读，不写库）。"""
     cols = "+".join(pricing.TOKENS)
     out = []
     for month in months:
@@ -1323,7 +1468,6 @@ def lb_self(db, cfg, months, now):
             cfg["share_roi"],
             now,
         )
-        lb_upsert(db, e, True)
         out.append(e)
     return out
 
@@ -1482,6 +1626,10 @@ def delete_leaderboard_entry(
         return {"removed": lb_remove(db, lb_config(db), peer_id)}
 
 
+def lb_source(req):
+    return f"{req.client.host if req.client else ''}|{req.headers.get('x-real-ip', '')}"
+
+
 def lb_allow(key):
     now = time.monotonic()
     q = _lb_hits.setdefault(key, deque())
@@ -1557,10 +1705,7 @@ def lb_receive(token, sync):
 
 @app.post(lb.SYNC_PATH)
 async def leaderboard_sync(req: Request):
-    source = (
-        f"{req.client.host if req.client else ''}|{req.headers.get('x-real-ip', '')}"
-    )
-    if not lb_allow(source):
+    if not lb_allow(lb_source(req)):
         return JSONResponse({"detail": "同步过于频繁，请稍后再试"}, 429)
     length = req.headers.get("content-length", "")
     if length and (not length.isdigit() or int(length) > lb.MAX_BODY):
@@ -1587,6 +1732,85 @@ async def leaderboard_sync(req: Request):
         return await asyncio.to_thread(lb_receive, token, sync)
     except HTTPException as ex:
         return JSONResponse({"detail": ex.detail}, ex.status_code)
+
+
+# ───────────── 访客只读榜单 ─────────────
+# 好友凭房间密钥（请求头 X-Room-Token）免登录查看当月榜单。只返回昵称、名次、月度美金 / Token、
+# 各工具构成、回本倍数与同步时间：不返回配置、房间密钥、月费、成员标识，也没有任何写入口。
+
+
+def lb_public_entry(e, salt):
+    return {
+        # 成员标识只在房间内部使用，对外换成不可逆的短哈希，仅作前端列表的稳定 key
+        "key": hashlib.sha256(f"{salt}:{e['peer_id']}".encode()).hexdigest()[:12],
+        "display_name": e["display_name"],
+        "is_host": bool(e["is_self"]),
+        "month": e["month"],
+        "total_cost_usd": e["total_cost_usd"],
+        "total_tokens": e["total_tokens"],
+        "by_tool": {
+            t: {"cost_usd": v["cost_usd"], "tokens": v["tokens"]}
+            for t, v in e["by_tool"].items()
+            if t in lb.TOOLS
+        },
+        "roi": e["roi"],
+        "updated_at": e["updated_at"],
+        "value": e["value"],
+        "rank": e["rank"],
+        "gap_to_first": e.get("gap_to_first"),
+    }
+
+
+def lb_public_view(month, sort, tool):
+    now = datetime.now(UTC)
+    with connect() as db:
+        db.execute("begin")
+        cfg = lb_config(db)
+        current = lb_current(now)
+        month = month or current
+        # 房主自己的汇总按本机数据实时计算，但不写库；其他成员用房间里保存的最近一次同步
+        rows = [e for e in lb_rows(db, [month]) if not e["is_self"]]
+        rows += [{**e, "is_self": True} for e in lb_self_entries(db, cfg, [month], now)]
+        ranked, unranked = lb.rank(rows, sort, tool)
+        salt = cfg["room_token"]
+        return {
+            "host": cfg["display_name"],
+            "month": month,
+            "current_month": current,
+            "months": lb_months(db, current),
+            "sort": sort,
+            "tool": tool,
+            "members": len(rows),
+            "entries": [lb_public_entry(e, salt) for e in ranked],
+            "unranked": [lb_public_entry(e, salt) for e in unranked],
+            "server_time": iso(now),
+        }
+
+
+@app.get(LB_PUBLIC_PATH)
+async def leaderboard_public(
+    req: Request,
+    month: Annotated[str, Query(pattern=lb.MONTH_PATTERN)] | None = None,
+    sort: lb.Sort = "cost",
+    tool: LB_TOOL = "all",
+):
+    # 与联机同步同级别的限流（独立计数），鉴权失败也计入，防止暴力猜测房间密钥
+    if not lb_allow("public|" + lb_source(req)):
+        return JSONResponse({"detail": "请求过于频繁，请稍后再试"}, 429)
+    denied = await asyncio.to_thread(
+        lb_denied, req.headers.get("x-room-token", "").strip()
+    )
+    if denied:
+        return JSONResponse({"detail": denied[1]}, denied[0])
+    return await asyncio.to_thread(lb_public_view, month, sort, tool)
+
+
+@app.get("/board", include_in_schema=False)
+def board_page():
+    """访客只读榜单页：与主看板同一份前端，前端按路径进入只读模式；数据仍需房间密钥。"""
+    return FileResponse(
+        ROOT / "static/index.html", headers={"Cache-Control": "no-store"}
+    )
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
